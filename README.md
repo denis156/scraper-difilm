@@ -86,15 +86,7 @@ Semua lewat environment variable (lihat `.env.example`).
       "proxied": true
     }
   ],
-  "subtitles": [
-    {
-      "id": "...",
-      "language": "English",
-      "label": "English",
-      "format": "vtt",
-      "url": "https://scraper.example.com/subtitle/eyJrIjoi..."
-    }
-  ],
+  "subtitles": [],
   "embed": {
     "type": "iframe",
     "url": "https://vidlink.pro/movie/155"
@@ -107,6 +99,9 @@ Semua lewat environment variable (lihat `.env.example`).
 - `sources` bisa kosong (`[]`) sementara `embed` tetap terisi — misalnya saat
   Vidlink hanya mengembalikan URL decoy/DASH. Player sebaiknya memakai `embed`
   sebagai fallback.
+- `subtitles` saat ini selalu `[]`: caption dari provider Vidlink sengaja tidak
+  diambil. Endpoint `/subtitle/{token}` (SRT → WebVTT) tetap disediakan untuk
+  sumber subtitle internal nanti.
 - Error selalu berbentuk `{"error":{"code":"...","message":"..."}}`.
 
 Status error penting: `400` parameter tidak valid, `401` API key salah/hilang,
@@ -128,8 +123,9 @@ Status error penting: `400` parameter tidak valid, `401` API key salah/hilang,
 4. Kualitas MP4 yang bertanda `requiresProxy` atau membawa `headers` (mis.
    `Origin`/`Referer` CDN) ditandatangani dan dilewatkan lewat `/stream`.
    Kualitas MP4 biasa dikembalikan sebagai URL langsung.
-5. `stream.captions` ditandatangani lewat `/subtitle`; saat diakses, proxy
-   mengambil SRT/VTT upstream (maks 4 MiB) dan mengonversi SRT → WebVTT.
+5. `stream.captions` sengaja diabaikan sehingga `subtitles` selalu `[]`.
+   Endpoint `/subtitle/{token}` tetap tersedia untuk subtitle milik sendiri
+   (mengambil SRT/VTT upstream maks 4 MiB dan mengonversi SRT → WebVTT).
 6. Retry 1x untuk HTTP 429/5xx; error 4xx lain langsung dikembalikan.
 
 ## Keamanan

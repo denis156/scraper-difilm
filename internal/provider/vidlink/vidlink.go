@@ -89,7 +89,6 @@ type apiStream struct {
 	DeliveryType    string                `json:"deliveryType"`
 	TTL             int                   `json:"TTL"`
 	Qualities       map[string]apiQuality `json:"qualities"`
-	Captions        []apiCaption          `json:"captions"`
 	Playlist        string                `json:"playlist"`
 	PlaylistHeaders map[string]string     `json:"playlistHeaders"`
 	PlaybackMeta    *apiPlaybackMetadata  `json:"playbackMetadata"`
@@ -112,13 +111,6 @@ type apiQuality struct {
 	Size          flexInt64         `json:"size"`
 	Headers       map[string]string `json:"headers"`
 	RequiresProxy bool              `json:"requiresProxy"`
-}
-
-type apiCaption struct {
-	ID       string `json:"id"`
-	URL      string `json:"url"`
-	Language string `json:"language"`
-	Type     string `json:"type"`
 }
 
 // flexInt64 accepts either a JSON number or a numeric string (Vidlink sends
@@ -150,8 +142,9 @@ func (f *flexInt64) UnmarshalJSON(b []byte) error {
 }
 
 // Fetch requests sources for media from Vidlink and converts them into the
-// provider result contract (signed proxy URLs, WebVTT subtitle URLs, embed
-// fallback).
+// provider result contract (signed proxy URLs, embed fallback). Provider
+// captions are intentionally ignored; subtitle tracks will come from our own
+// source later.
 func (p *Provider) Fetch(ctx context.Context, media provider.Media) (*provider.Result, error) {
 	if !media.Valid() {
 		return nil, errors.New("vidlink: invalid media")
@@ -183,7 +176,7 @@ func (p *Provider) Fetch(ctx context.Context, media provider.Media) (*provider.R
 		Episode:   media.Episode,
 		SourceID:  resp.SourceID,
 		Sources:   make([]provider.Source, 0, len(resp.Stream.Qualities)+1),
-		Subtitles: make([]provider.Subtitle, 0, len(resp.Stream.Captions)),
+		Subtitles: make([]provider.Subtitle, 0),
 		Embed: &provider.Embed{
 			Type: "iframe",
 			URL:  p.embedURL(media),
@@ -251,28 +244,6 @@ func (p *Provider) Fetch(ctx context.Context, media provider.Media) (*provider.R
 		if src, ok := p.playlistSource(resp.Stream); ok {
 			result.Sources = append(result.Sources, src)
 		}
-	}
-
-	for _, c := range resp.Stream.Captions {
-		u, ok := allowedPublicURL(c.URL)
-		if !ok {
-			continue
-		}
-		link, err := p.linker.SubtitleURL(u.String())
-		if err != nil {
-			continue
-		}
-		language := strings.TrimSpace(c.Language)
-		if language == "" {
-			language = "Unknown"
-		}
-		result.Subtitles = append(result.Subtitles, provider.Subtitle{
-			ID:       c.ID,
-			Language: language,
-			Label:    language,
-			Format:   "vtt",
-			URL:      link,
-		})
 	}
 
 	return result, nil

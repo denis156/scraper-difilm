@@ -156,16 +156,10 @@ func TestFetchMovie(t *testing.T) {
 		t.Errorf("720p source = %+v", direct)
 	}
 
-	if len(res.Subtitles) != 2 {
-		t.Fatalf("Subtitles = %+v, want 2", res.Subtitles)
-	}
-	sub := res.Subtitles[0]
-	if sub.Language != "English" || sub.Format != "vtt" || !strings.HasPrefix(sub.URL, "https://scraper.test/subtitle/") {
-		t.Errorf("subtitle = %+v", sub)
-	}
-	subClaims, err := signer.Verify(strings.TrimPrefix(sub.URL, "https://scraper.test/subtitle/"), stream.KindSubtitle)
-	if err != nil || subClaims.URL != "https://cacdn.example.com/en.srt?Policy=x" {
-		t.Errorf("subtitle claims = (%+v, %v)", subClaims, err)
+	// Provider captions are ignored for now: subtitles stay an empty non-nil
+	// slice so the JSON contract always carries [].
+	if res.Subtitles == nil || len(res.Subtitles) != 0 {
+		t.Fatalf("Subtitles = %+v, want empty non-nil slice (provider captions ignored)", res.Subtitles)
 	}
 }
 
