@@ -70,6 +70,10 @@ func (p *Proxy) proxyRef(ref string, base *url.URL, token string, claims Claims,
 	}
 	absolute.Fragment = ""
 	absolute.RawFragment = ""
+	if tokenURL, err := url.Parse(claims.URL); err == nil && absolute.RawQuery == "" && tokenURL.RawQuery != "" &&
+		strings.EqualFold(tokenURL.Scheme, absolute.Scheme) && strings.EqualFold(tokenURL.Host, absolute.Host) {
+		absolute.RawQuery = tokenURL.RawQuery
+	}
 
 	if claims.Playlist {
 		if rel, ok := relativeUnderBase(claims.URL, absolute); ok {

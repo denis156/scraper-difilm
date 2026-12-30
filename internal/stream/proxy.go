@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,7 +19,7 @@ import (
 )
 
 const (
-	maxPlaylistBytes = 2 << 20
+	maxPlaylistBytes = 4 << 20
 	maxSubtitleBytes = 4 << 20
 	subtitleTimeout  = 15 * time.Second
 )
@@ -29,6 +30,11 @@ var copyBufPool = sync.Pool{
 		return &buf
 	},
 }
+
+// vidsrcStaticpRE matches vidsrc's photo-prepended MPEG-TS segments:
+// /staticp/<ck>/<Q>/<code>-<hex>.jpg where the number of leading image bytes is
+// parseInt(hex, 16) - parseInt(ck[:7], 16).
+var vidsrcStaticpRE = regexp.MustCompile(`^/staticp/([0-9a-f]{32})/[0-9a-f]{32}/[A-Za-z0-9_-]{22}-([0-9a-f]{1,10})\.jpg$`)
 
 // Proxy serves signed stream and subtitle tokens. It streams media bodies
 // without buffering, rewrites HLS playlists so every child URI is signed, and
@@ -119,6 +125,9 @@ func streamRequestURL(r *http.Request, token string, claims Claims) (string, err
 		return "", errors.New("invalid token url")
 	}
 	rel.RawQuery = r.URL.RawQuery
+	if rel.RawQuery == "" && tokenURL.RawQuery != "" {
+		rel.RawQuery = tokenURL.RawQuery
+	}
 	rel.Fragment = ""
 	rel.RawFragment = ""
 	resolved := baseDirURL(tokenURL).ResolveReference(rel).String()
@@ -133,6 +142,7 @@ func (p *Proxy) serveStream(w http.ResponseWriter, r *http.Request, claims Claim
 	if r.Method == http.MethodHead {
 		method = http.MethodHead
 	}
+	cut, _ := photoOffset(upstreamURL)
 	upReq, err := http.NewRequestWithContext(r.Context(), method, upstreamURL, nil)
 	if err != nil {
 		writeProxyError(w, http.StatusBadGateway, "upstream_error", "upstream media request failed")
@@ -147,7 +157,7 @@ func (p *Proxy) serveStream(w http.ResponseWriter, r *http.Request, claims Claim
 	}
 
 	rangeHeader := ""
-	if method == http.MethodGet {
+	if method == http.MethodGet && cut == 0 {
 		rangeHeader = strings.TrimSpace(r.Header.Get("Range"))
 		if rangeHeader != "" {
 			upReq.Header.Set("Range", rangeHeader)
@@ -169,8 +179,21 @@ func (p *Proxy) serveStream(w http.ResponseWriter, r *http.Request, claims Claim
 	}
 
 	finalURL := resp.Request.URL
+	if c, ok := photoOffset(finalURL.String()); ok {
+		cut = c
+	}
 	if method == http.MethodHead {
 		copyStreamHeaders(w.Header(), resp.Header)
+		if cut > 0 {
+			w.Header().Set("Content-Type", "video/mp2t")
+			if resp.ContentLength >= cut {
+				w.Header().Set("Content-Length", strconv.FormatInt(resp.ContentLength-cut, 10))
+			} else {
+				w.Header().Del("Content-Length")
+			}
+			w.Header().Del("Content-Range")
+			w.Header().Del("Accept-Ranges")
+		}
 		w.WriteHeader(resp.StatusCode)
 		return
 	}
@@ -212,11 +235,61 @@ func (p *Proxy) serveStream(w http.ResponseWriter, r *http.Request, claims Claim
 		return
 	}
 
+	if cut > 0 {
+		// vidsrc prepends a "photo" to each MPEG-TS segment; strip it before
+		// handing the bytes to the player.
+		if _, err := io.CopyN(io.Discard, resp.Body, cut); err != nil {
+			p.logger.Warn("strip photo prefix failed", "host", finalURL.Host, "error", err)
+			writeProxyError(w, http.StatusBadGateway, "upstream_error", "upstream media request failed")
+			return
+		}
+		copyStreamHeaders(w.Header(), resp.Header)
+		w.Header().Set("Content-Type", "video/mp2t")
+		if resp.ContentLength >= cut {
+			w.Header().Set("Content-Length", strconv.FormatInt(resp.ContentLength-cut, 10))
+		} else {
+			w.Header().Del("Content-Length")
+		}
+		w.Header().Del("Content-Range")
+		w.Header().Del("Accept-Ranges")
+		w.WriteHeader(http.StatusOK)
+		if err := copyBody(w, resp.Body); err != nil && !errors.Is(err, context.Canceled) {
+			p.logger.Debug("stream copy ended", "host", finalURL.Host, "error", err)
+		}
+		return
+	}
+
 	copyStreamHeaders(w.Header(), resp.Header)
 	w.WriteHeader(resp.StatusCode)
 	if err := copyBody(w, resp.Body); err != nil && !errors.Is(err, context.Canceled) {
 		p.logger.Debug("stream copy ended", "host", finalURL.Host, "error", err)
 	}
+}
+
+// photoOffset returns the number of leading image bytes to strip from a
+// vidsrc /staticp/ segment URL, or 0 when the URL is not such a segment.
+func photoOffset(rawURL string) (int64, bool) {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return 0, false
+	}
+	m := vidsrcStaticpRE.FindStringSubmatch(u.Path)
+	if len(m) != 3 {
+		return 0, false
+	}
+	prefix, err := strconv.ParseInt(m[1][:7], 16, 64)
+	if err != nil {
+		return 0, false
+	}
+	suffix, err := strconv.ParseInt(m[2], 16, 64)
+	if err != nil {
+		return 0, false
+	}
+	cut := suffix - prefix
+	if cut <= 0 || cut >= 50_000_000 {
+		return 0, false
+	}
+	return cut, true
 }
 
 // ServeSubtitle handles GET/HEAD /subtitle/{token}: it fetches the upstream
@@ -333,7 +406,7 @@ func isPlaylistCandidate(contentType string, finalURL *url.URL, rangeHeader stri
 		return false
 	}
 	ct := strings.ToLower(contentType)
-	if strings.Contains(ct, "mpegurl") || strings.Contains(ct, "dash+xml") {
+	if strings.Contains(ct, "mpegurl") || strings.Contains(ct, "dash+xml") || strings.Contains(ct, "text/plain") {
 		return true
 	}
 	if finalURL == nil {

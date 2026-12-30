@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -409,6 +410,144 @@ func TestServePlaylistTokenUsesSameTokenForChildrenWithCookie(t *testing.T) {
 	tp.proxy.ServeStream(rec, req, token)
 	if rec.Code != http.StatusForbidden {
 		t.Errorf("traversal status = %d, want 403", rec.Code)
+	}
+}
+
+func TestServeStreamVidsrcPlaylistTokenAndPhotoSegments(t *testing.T) {
+	const (
+		ck     = "9b89149ba49152f4189ae65924249c65"
+		q      = "6a909f4727881a3469bd52fa9b42122c"
+		segHex = "9bab0e3"
+		cut    = 139162
+	)
+	tsBytes := []byte("\x47\x40\x00\x30\xa6\x00\xff\xff")
+	segmentBody := append([]byte(strings.Repeat("P", cut)), tsBytes...)
+
+	var (
+		masterQuery, variantQuery, segQuery, segRange string
+	)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/plp/master":
+			masterQuery = r.URL.RawQuery
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			_, _ = io.WriteString(w, "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=100\n/plp/master/low\n")
+		case "/plp/master/low":
+			variantQuery = r.URL.RawQuery
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			_, _ = io.WriteString(w, "#EXTM3U\n#EXTINF:5.0,\n/staticp/"+ck+"/"+q+"/gikJRH85ehIPn4b-2OaSRA-"+segHex+".jpg\n")
+		case "/staticp/" + ck + "/" + q + "/gikJRH85ehIPn4b-2OaSRA-" + segHex + ".jpg":
+			segQuery = r.URL.RawQuery
+			segRange = r.Header.Get("Range")
+			w.Header().Set("Content-Type", "image/jpeg; charset=UTF-8")
+			_, _ = w.Write(segmentBody)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+	tp := newTestProxy(t, upstream)
+	token := tp.playlistToken(t, upstream.URL+"/plp/master?token=JWT", nil)
+
+	req := httptest.NewRequest(http.MethodGet, "/stream/"+token, nil)
+	rec := httptest.NewRecorder()
+	tp.proxy.ServeStream(rec, req, token)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("master status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	if masterQuery != "token=JWT" {
+		t.Errorf("master upstream query = %q", masterQuery)
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "application/vnd.apple.mpegurl; charset=utf-8" {
+		t.Errorf("master Content-Type = %q", ct)
+	}
+	wantVariant := "/stream/" + token + "/master/low?token=JWT"
+	if !strings.Contains(rec.Body.String(), wantVariant) {
+		t.Fatalf("master body = %q, want variant %q", rec.Body.String(), wantVariant)
+	}
+
+	// The variant is a child under the playlist directory and inherits the
+	// master's upstream token query.
+	variantURL, err := url.Parse(wantVariant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req = httptest.NewRequest(http.MethodGet, variantURL.RequestURI(), nil)
+	rec = httptest.NewRecorder()
+	tp.proxy.ServeStream(rec, req, token)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("variant status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	if variantQuery != "token=JWT" {
+		t.Errorf("variant upstream query = %q", variantQuery)
+	}
+	var segPath string
+	for _, line := range strings.Split(strings.TrimSpace(rec.Body.String()), "\n") {
+		if line != "" && !strings.HasPrefix(line, "#") {
+			segPath = line
+			break
+		}
+	}
+	if !strings.HasPrefix(segPath, "/stream/") {
+		t.Fatalf("segment path = %q", segPath)
+	}
+	segToken := strings.TrimPrefix(segPath, "/stream/")
+	segClaims, err := tp.signer.Verify(segToken, KindStream)
+	if err != nil {
+		t.Fatalf("verify segment token: %v", err)
+	}
+	if !strings.Contains(segClaims.URL, "/staticp/"+ck+"/") || !strings.HasSuffix(segClaims.URL, "?token=JWT") {
+		t.Fatalf("segment claims URL = %q", segClaims.URL)
+	}
+
+	// Range requests are ignored for photo-prepended segments; the prefix is
+	// stripped and the response is served as MPEG-TS.
+	req = httptest.NewRequest(http.MethodGet, segPath, nil)
+	req.Header.Set("Range", "bytes=0-1")
+	rec = httptest.NewRecorder()
+	tp.proxy.ServeStream(rec, req, segToken)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("segment status = %d body=%q", rec.Code, rec.Body.String())
+	}
+	if segQuery != "token=JWT" || segRange != "" {
+		t.Errorf("segment upstream query=%q range=%q", segQuery, segRange)
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "video/mp2t" {
+		t.Errorf("segment Content-Type = %q", ct)
+	}
+	if got := rec.Body.Bytes(); !strings.HasPrefix(string(got), "\x47\x40\x00\x30\xa6") {
+		t.Errorf("segment body prefix not stripped: % x", got[:min(len(got), 8)])
+	}
+	if rec.Body.Len() != len(tsBytes) {
+		t.Errorf("segment length = %d, want %d", rec.Body.Len(), len(tsBytes))
+	}
+
+	// HEAD on a segment reports the stripped length and TS type.
+	req = httptest.NewRequest(http.MethodHead, segPath, nil)
+	rec = httptest.NewRecorder()
+	tp.proxy.ServeStream(rec, req, segToken)
+	if rec.Code != http.StatusOK || rec.Header().Get("Content-Type") != "video/mp2t" {
+		t.Errorf("segment HEAD = %d %q", rec.Code, rec.Header().Get("Content-Type"))
+	}
+	if rec.Header().Get("Content-Length") != "" && rec.Header().Get("Content-Length") != "8" {
+		t.Errorf("segment HEAD Content-Length = %q", rec.Header().Get("Content-Length"))
+	}
+}
+
+func TestPhotoOffset(t *testing.T) {
+	const path = "https://media.test/staticp/9b89149ba49152f4189ae65924249c65/6a909f4727881a3469bd52fa9b42122c/gikJRH85ehIPn4b-2OaSRA-9bab0e3.jpg"
+	cut, ok := photoOffset(path)
+	if !ok || cut != 139162 {
+		t.Fatalf("photoOffset = %d %v, want 139162 true", cut, ok)
+	}
+	for _, raw := range []string{
+		"https://media.test/plp/abc",
+		"https://media.test/staticp/short/6a909f4727881a3469bd52fa9b42122c/gikJRH85ehIPn4b-2OaSRA-9bab0e3.jpg",
+		"https://media.test/staticp/9b89149ba49152f4189ae65924249c65/6a909f4727881a3469bd52fa9b42122c/gikJRH85ehIPn4b-2OaSRA-0.jpg",
+	} {
+		if _, ok := photoOffset(raw); ok {
+			t.Errorf("photoOffset(%q) = ok, want false", raw)
+		}
 	}
 }
 
