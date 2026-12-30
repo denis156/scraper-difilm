@@ -15,6 +15,7 @@ import (
 	"github.com/denis156/scraper-difilm/internal/httpx"
 	"github.com/denis156/scraper-difilm/internal/provider"
 	"github.com/denis156/scraper-difilm/internal/provider/vidlink"
+	"github.com/denis156/scraper-difilm/internal/provider/vidrock"
 	"github.com/denis156/scraper-difilm/internal/provider/vidsrc"
 	"github.com/denis156/scraper-difilm/internal/server"
 	"github.com/denis156/scraper-difilm/internal/stream"
@@ -57,7 +58,17 @@ func run() error {
 		return err
 	}
 
-	providers := []provider.Provider{vid, vidsrcProvider}
+	vidrockProvider, err := vidrock.New(vidrock.Config{
+		BaseURL: cfg.VidrockBaseURL,
+		Client:  client,
+		Linker:  linker,
+	})
+	if err != nil {
+		return err
+	}
+
+	providers := []provider.Provider{vid, vidsrcProvider, vidrockProvider}
+	providerNames := []string{vid.Name(), vidsrcProvider.Name(), vidrockProvider.Name()}
 	srv, err := server.New(cfg, providers, vid.Name(), signer, linker, client, logger)
 	if err != nil {
 		return err
@@ -80,7 +91,7 @@ func run() error {
 	go func() {
 		logger.Info("starting scraper-difilm",
 			"addr", cfg.Addr,
-			"providers", []string{vid.Name(), vidsrcProvider.Name()},
+			"providers", providerNames,
 			"default_provider", vid.Name(),
 			"cache_ttl", cfg.CacheTTL.String(),
 			"provider_timeout", cfg.ProviderTimeout.String(),

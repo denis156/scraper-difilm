@@ -21,6 +21,7 @@ const (
 	defaultStreamURLTTL    = 6 * time.Hour
 	defaultVidlinkBaseURL  = "https://vidlink.pro"
 	defaultVidsrcBaseURL   = "https://vidsrc2.ru"
+	defaultVidrockBaseURL  = "https://vidrock.to"
 	minAPIKeyLength        = 16
 	minSigningKeyLength    = 16
 )
@@ -37,6 +38,7 @@ type Config struct {
 	PublicBaseURL   string
 	VidlinkBaseURL  string
 	VidsrcBaseURL   string
+	VidrockBaseURL  string
 	LogLevel        slog.Level
 }
 
@@ -53,6 +55,7 @@ func load(getenv func(string) string) (Config, error) {
 		StreamURLTTL:    defaultStreamURLTTL,
 		VidlinkBaseURL:  defaultVidlinkBaseURL,
 		VidsrcBaseURL:   defaultVidsrcBaseURL,
+		VidrockBaseURL:  defaultVidrockBaseURL,
 		LogLevel:        slog.LevelInfo,
 	}
 
@@ -138,6 +141,14 @@ func load(getenv func(string) string) (Config, error) {
 			return Config{}, fmt.Errorf("VIDSRC_BASE_URL: %w", err)
 		}
 		cfg.VidsrcBaseURL = normalized
+	}
+
+	if raw := strings.TrimSpace(getenv("VIDROCK_BASE_URL")); raw != "" {
+		normalized, err := normalizeBaseURL(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("VIDROCK_BASE_URL: %w", err)
+		}
+		cfg.VidrockBaseURL = normalized
 	}
 
 	if raw := strings.ToLower(strings.TrimSpace(getenv("LOG_LEVEL"))); raw != "" {

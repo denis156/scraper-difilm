@@ -1,7 +1,8 @@
 # scraper-difilm
 
-Backend "scraper" untuk DiFilm. Mendukung dua provider: **vidlink.pro** (default)
-dan **vidsrc** (`vidsrc2.ru`), dipilih manual lewat query `?provider=vidlink|vidsrc`.
+Backend "scraper" untuk DiFilm. Mendukung tiga provider: **vidlink.pro**
+(default), **vidsrc** (`vidsrc2.ru`), dan **vidrock** (`vidrock.to`), dipilih
+manual lewat query `?provider=vidlink|vidsrc|vidrock`.
 Ditulis dengan Go (stdlib `net/http` + `golang.org/x/crypto` + `wazero` untuk
 dekripsi WASM per-respons), tanpa browser headless, database, atau Redis — cocok
 untuk VPS 1 vCPU / 1 GB RAM.
@@ -9,7 +10,8 @@ untuk VPS 1 vCPU / 1 GB RAM.
 ## Fitur
 
 - `GET /api/v1/movie/{tmdbId}` dan `GET /api/v1/tv/{tmdbId}/seasons/{s}/episodes/{e}`
-  dengan query opsional `?provider=vidlink` (default) atau `?provider=vidsrc`
+  dengan query opsional `?provider=vidlink` (default), `?provider=vidsrc`,
+  atau `?provider=vidrock`
 - Auth API key (`X-API-Key` atau `Authorization: Bearer`) untuk endpoint API
 - Cache in-memory + singleflight (error tidak di-cache), header `X-Cache: HIT|MISS`
 - URL stream/subtitle bertanda tangan HMAC-SHA256 dan kedaluwarsa
@@ -54,6 +56,10 @@ curl -H "Authorization: Bearer $SCRAPER_API_KEY" \
 # Provider kedua (vidsrc)
 curl -H "X-API-Key: $SCRAPER_API_KEY" \
   "http://localhost:8080/api/v1/movie/550?provider=vidsrc"
+
+# Provider ketiga (vidrock)
+curl -H "X-API-Key: $SCRAPER_API_KEY" \
+  "http://localhost:8080/api/v1/movie/550?provider=vidrock"
 ```
 
 ## Konfigurasi
@@ -73,6 +79,7 @@ Semua lewat environment variable (lihat `.env.example`).
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error` |
 | `VIDLINK_BASE_URL` | `https://vidlink.pro` | Override origin Vidlink |
 | `VIDSRC_BASE_URL` | `https://vidsrc2.ru` | Override origin Vidsrc |
+| `VIDROCK_BASE_URL` | `https://vidrock.to` | Override origin Vidrock |
 
 ## Format respons API
 
@@ -155,6 +162,25 @@ stream/subtitle.
    saat streaming dan disajikan sebagai `video/mp2t`.
 5. Vidsrc tidak menyediakan subtitle yang dipakai, jadi `subtitles` selalu `[]`.
 
+## Cara kerja provider Vidrock
+
+1. Panggil API JSON `{base}/api/movie/{tmdbId}` atau
+   `{base}/api/tv/{tmdbId}/{season}/{episode}` dengan User-Agent browser serta
+   `Origin`/`Referer` `{base}/`. Respons berisi peta server bernama (`Nova`,
+   `Astra`, `Atlas`, `Lyra`, `Elara`, dst.) dengan `url`, `language`, `flag`,
+   `type`; entri dengan `url` kosong dilewati.
+2. `url` tiap server adalah base64url AES-256-GCM: 12 byte pertama nonce,
+   sisanya ciphertext + tag 16 byte, didekripsi dengan kunci statis dari JS
+   player (tanpa WASM/browser).
+3. URL hasil dekripsi ditandatangani lewat `/stream` dengan header
+   `Origin: {base}` (sebagian host menolak tanpa Origin). Sumber HLS memakai
+   playlist proxy; MP4 memakai stream proxy. Urutan sumber mengikuti nama server.
+4. Proxy segmen menormalkan segmen yang menyamar sebagai gambar: MPEG-TS yang
+   dibungkus PNG berisi chunk `tsDa` diekstrak isinya, dan file `.jpg`/`.png`
+   berisi TS mentah (`0x47`) disajikan sebagai `video/mp2t`.
+5. Subtitle dan host yang mati/timeout dilewati; `subtitles` selalu `[]` dan
+   `embed` menunjuk halaman embed Vidrock.
+
 ## Keamanan
 
 - **API key** hanya untuk `/api/v1/...`; dibandingkan dalam waktu konstan
@@ -168,8 +194,8 @@ stream/subtitle.
 - **SSRF**: semua koneksi outbound lewat `httpx.NewClient()` yang memeriksa IP
   hasil resolve pada saat dial; alamat private/loopback/link-local/CGNAT/
   dokumentasi/benchmark diblokir, termasuk IPv4-mapped IPv6. Redirect dibatasi
-  5 hop dan hanya http(s). `PUBLIC_BASE_URL`/`VIDLINK_BASE_URL`/`VIDSRC_BASE_URL`
-  harus origin tanpa path.
+  5 hop dan hanya http(s). `PUBLIC_BASE_URL`/`VIDLINK_BASE_URL`/`VIDSRC_BASE_URL`/
+  `VIDROCK_BASE_URL` harus origin tanpa path.
 - Log tidak pernah mencatat token stream/subtitle; hanya host/route/status.
 - Catatan: jika environment memakai `HTTP_PROXY`, koneksi menuju proxy juga
   melewati pemeriksaan IP (proxy lokal akan ditolak). Di VPS produksi biasanya
@@ -214,7 +240,8 @@ Set `PUBLIC_BASE_URL=https://scraper.example.com` dan
 
 ## Batasan saat ini
 
-- Provider dipilih manual (`vidlink` / `vidsrc`); tidak ada fallback otomatis.
+- Provider dipilih manual (`vidlink` / `vidsrc` / `vidrock`); tidak ada
+  fallback otomatis.
   Provider baru ditambahkan sebagai paket `internal/provider/<nama>` yang
   mengimplementasikan `provider.Provider`, tanpa mengubah layer server.
 - DASH/MPD belum di-proxy (sumber DASH dilewati, pakai `embed`).
@@ -238,6 +265,7 @@ internal/httpx/              HTTP client outbound + proteksi SSRF
 internal/provider/           kontrak Provider/Source/Subtitle/Embed
 internal/provider/vidlink/   token secretbox + klien API Vidlink
 internal/provider/vidsrc/    alur HTTP vidsrc + dekripsi WASM (wazero)
+internal/provider/vidrock/   API vidrock + dekripsi AES-256-GCM URL sumber
 internal/stream/             signer HMAC, linker, proxy MP4/HLS, SRT→VTT
 internal/server/             routing, auth, CORS, cache, log, recovery
 deploy/                      unit systemd
