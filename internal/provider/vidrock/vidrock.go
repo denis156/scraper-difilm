@@ -245,9 +245,11 @@ func (p *Provider) Fetch(ctx context.Context, media provider.Media) (*provider.R
 		if err != nil {
 			continue
 		}
-		quality := "auto (" + c.name + ")"
+		// Vidrock tidak mengembalikan kualitas per sumber; label memakai nama
+		// server dan bahasa agar pilihan bahasa jelas di dropdown.
+		quality := c.name
 		if c.language != "" {
-			quality = "auto (" + c.name + " · " + c.language + ")"
+			quality = c.name + " · " + c.language
 		}
 		sources = append(sources, provider.Source{
 			URL:      link,

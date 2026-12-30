@@ -139,9 +139,9 @@ func TestFetchMovie(t *testing.T) {
 		urlPart  string
 		playlist bool
 	}{
-		{"hls", "auto (Alpha)", "/hls/alpha.m3u8?x=1", true},
-		{"mp4", "auto (Movie)", "/files/movie.mp4", false},
-		{"hls", "auto (Zeta · English)", "/hls/zeta.m3u8", true},
+		{"hls", "Alpha", "/hls/alpha.m3u8?x=1", true},
+		{"mp4", "Movie", "/files/movie.mp4", false},
+		{"hls", "Zeta · English", "/hls/zeta.m3u8", true},
 	}
 	for i, w := range want {
 		src := res.Sources[i]
@@ -191,9 +191,9 @@ func TestFetchPrefersOriginalLanguage(t *testing.T) {
 	}
 	// Japanese (original) first, then the rest in name order.
 	want := []string{
-		"auto (Vega · Japanese)",
-		"auto (Astra · English)",
-		"auto (Elara · Hindi)",
+		"Vega · Japanese",
+		"Astra · English",
+		"Elara · Hindi",
 	}
 	for i, quality := range want {
 		if res.Sources[i].Quality != quality {

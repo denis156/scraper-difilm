@@ -180,7 +180,8 @@ stream/subtitle.
    mengikuti nama server. Bila `?lang=` cocok dengan `language` salah satu
    server (mis. `ja` → `Japanese`), sumber itu dipindah ke urutan pertama
    sehingga default memutar bahasa asli; sumber lain tetap tersedia di daftar
-   kualitas. Field `language` pada source dan label kualitas ikut diisi.
+   kualitas. Field `language` pada source dan label kualitas ikut diisi
+   (mis. `Vega · Japanese`; tanpa prefiks `auto`).
 4. Proxy segmen menormalkan segmen yang menyamar sebagai gambar: MPEG-TS yang
    dibungkus PNG berisi chunk `tsDa` diekstrak isinya, dan file `.jpg`/`.png`
    berisi TS mentah (`0x47`) disajikan sebagai `video/mp2t`.
