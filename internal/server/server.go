@@ -81,6 +81,8 @@ func New(cfg config.Config, p provider.Provider, signer *stream.Signer, linker *
 	mux.HandleFunc("/api/v1/movie/{id}", s.handleMethodNotAllowed)
 	mux.Handle("GET /api/v1/tv/{id}/seasons/{season}/episodes/{episode}", s.requireAPIKey(http.HandlerFunc(s.handleTV)))
 	mux.HandleFunc("/api/v1/tv/{id}/seasons/{season}/episodes/{episode}", s.handleMethodNotAllowed)
+	mux.HandleFunc("GET /stream/{token}/{path...}", s.handleStream)
+	mux.HandleFunc("/stream/{token}/{path...}", s.handleMethodNotAllowed)
 	mux.HandleFunc("GET /stream/{token}", s.handleStream)
 	mux.HandleFunc("/stream/{token}", s.handleMethodNotAllowed)
 	mux.HandleFunc("GET /subtitle/{token}", s.handleSubtitle)

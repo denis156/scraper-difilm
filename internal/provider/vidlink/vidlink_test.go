@@ -77,7 +77,8 @@ func TestFetchMovie(t *testing.T) {
 	    "id": "primary", "type": "file", "deliveryType": "file", "TTL": 3600,
 	    "qualities": {
 	      "480": {"type":"mp4","url":"https://www.fzmovies.net/movie-Test--hmp4.htm?s=1","codecName":"hevc","size":"100","requiresProxy":false,"headers":{}},
-	      "1080": {"type":"mp4","url":"https://cdn.example.com/1080.mp4?sign=a&t=1","codecName":"h264","size":"971139320","requiresProxy":true,"headers":{"origin":"https://filmboom.top","referer":"https://filmboom.top/"}},
+	      "426": {"type":"mp4","url":"https://ailok.pe/info/The Matrix-79767-480P-h265","codecName":"hevc","size":"100","requiresProxy":false,"headers":{}},
+	      "1080": {"type":"mp4","url":"https://cdn.example.com/1080.mp4?sign=a&t=1","codecName":"h264","size":"971139320","requiresProxy":true,"headers":{"origin":"https://filmboom.top","referer":"https://filmboom.top/","cookie":"Edge-Cache-Cookie=secret"}},
 	      "720": {"type":"mp4","url":"https://cdn.example.com/720.mp4?sign=b","codecName":"h264","size":500000,"requiresProxy":false,"headers":{}},
 	      "360": {"type":"mp4","url":"https://www.fzmovies.cms/movie-Test_1080P-.html/season-0/episode-0-r480P","codecName":"hevc","size":"200","requiresProxy":false,"headers":{}},
 	      "240": {"type":"dash","url":"https://cdn.example.com/240.mpd","requiresProxy":false,"headers":{}},
@@ -105,8 +106,8 @@ func TestFetchMovie(t *testing.T) {
 	if !strings.HasPrefix(gotPath, "/api/b/movie/") || gotQuery != "multiLang=1" {
 		t.Errorf("request = %s?%s", gotPath, gotQuery)
 	}
-	if got := gotHeaders.Get("X-Playback-Environment"); got != "standard" {
-		t.Errorf("X-Playback-Environment = %q", got)
+	if got := gotHeaders.Get("X-Playback-Environment"); got != "dash-hevc" {
+		t.Errorf("X-Playback-Environment = %q, want dash-hevc", got)
 	}
 	if !strings.HasPrefix(gotHeaders.Get("Origin"), "http://") || !strings.HasSuffix(gotHeaders.Get("Referer"), "/") {
 		t.Errorf("Origin/Referer = %q / %q", gotHeaders.Get("Origin"), gotHeaders.Get("Referer"))
@@ -143,6 +144,12 @@ func TestFetchMovie(t *testing.T) {
 	if claims.Headers["Origin"] != "https://filmboom.top" || claims.Headers["Referer"] != "https://filmboom.top/" {
 		t.Errorf("claims headers = %v", claims.Headers)
 	}
+	if claims.Playlist {
+		t.Error("plain MP4 stream token must not be a playlist token")
+	}
+	if _, hasCookie := claims.Headers["Cookie"]; hasCookie {
+		t.Errorf("plain stream token must not carry Cookie: %v", claims.Headers)
+	}
 
 	direct := res.Sources[1]
 	if direct.Proxied || direct.URL != "https://cdn.example.com/720.mp4?sign=b" || direct.SizeBytes != 500000 {
@@ -166,7 +173,7 @@ func TestFetchTVRequestAndEmbed(t *testing.T) {
 	var gotPath string
 	p, srv := newTestProvider(t, func(w http.ResponseWriter, r *http.Request) {
 		gotPath = r.URL.Path
-		_, _ = io.WriteString(w, `{"sourceId":"mwVault","stream":{"type":"hls","deliveryType":"hls","playlist":"https://cdn.example.com/master.m3u8","requiresProxy":false,"captions":[]}}`)
+		_, _ = io.WriteString(w, `{"sourceId":"mwVault","stream":{"type":"hls","deliveryType":"hls","playlist":"https://cdn.example.com/master.m3u8","playlistHeaders":{"Cookie":"Edge-Cache-Cookie=abc","Referer":"https://cdn.example.com/","Origin":"https://cdn.example.com"},"requiresProxy":false,"playbackMetadata":{"format":"HLS","codecName":"h264","resolutions":["480"],"size":"574401339"},"captions":[]}}`)
 	})
 
 	res, err := p.Fetch(context.Background(), provider.Media{Type: "tv", TMDBID: 1396, Season: 1, Episode: 2})
@@ -182,24 +189,47 @@ func TestFetchTVRequestAndEmbed(t *testing.T) {
 	if res.Embed == nil || res.Embed.URL != srv.URL+"/tv/1396/1/2" {
 		t.Errorf("Embed = %+v", res.Embed)
 	}
-	if len(res.Sources) != 1 || res.Sources[0].Type != "hls" || res.Sources[0].Quality != "auto" || !res.Sources[0].Proxied || !strings.HasPrefix(res.Sources[0].URL, "https://scraper.test/stream/") {
-		t.Fatalf("Sources = %+v", res.Sources)
+	if len(res.Sources) != 1 {
+		t.Fatalf("Sources = %+v, want 1", res.Sources)
+	}
+	src := res.Sources[0]
+	if src.Type != "hls" || src.Quality != "480p" || src.Codec != "h264" || src.SizeBytes != 574401339 || !src.Proxied || !strings.HasPrefix(src.URL, "https://scraper.test/stream/") {
+		t.Fatalf("source = %+v", src)
+	}
+	claims, err := stream.NewSigner([]byte("test-signing-key-0123456789")).Verify(
+		strings.TrimPrefix(src.URL, "https://scraper.test/stream/"), stream.KindStream,
+	)
+	if err != nil {
+		t.Fatalf("verify playlist token: %v", err)
+	}
+	if !claims.Playlist || claims.Headers["Cookie"] != "Edge-Cache-Cookie=abc" || claims.Headers["Referer"] != "https://cdn.example.com/" {
+		t.Errorf("playlist claims = %+v", claims)
 	}
 }
 
-func TestFetchSkipsDASHButKeepsEmbed(t *testing.T) {
-	p, srv := newTestProvider(t, func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.WriteString(w, `{"sourceId":"mwVault","stream":{"type":"dash","deliveryType":"dash","playlist":"https://cdn.example.com/index.mpd","requiresProxy":true,"captions":[]}}`)
+func TestFetchDASHPlaylist(t *testing.T) {
+	p, _ := newTestProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"sourceId":"mwVault","stream":{"id":"x","type":"dash","deliveryType":"dash","playlist":"https://sbcdn7.hakunaymatata.com/dash/123_0_0_480_h265/index_web.mpd","playlistHeaders":{"Cookie":"Edge-Cache-Cookie=abc"},"requiresProxy":true,"playbackMetadata":{"format":"DASH","codecName":"hevc","resolutions":["480"],"size":"506849465","duration":8348},"captions":[]}}`)
 	})
-	res, err := p.Fetch(context.Background(), provider.Media{Type: "movie", TMDBID: 155})
+	res, err := p.Fetch(context.Background(), provider.Media{Type: "movie", TMDBID: 550})
 	if err != nil {
 		t.Fatalf("Fetch: %v", err)
 	}
-	if len(res.Sources) != 0 {
-		t.Errorf("Sources = %+v, want empty for DASH", res.Sources)
+	if len(res.Sources) != 1 {
+		t.Fatalf("Sources = %+v, want 1 DASH source", res.Sources)
 	}
-	if res.Embed == nil || res.Embed.URL != srv.URL+"/movie/155" {
-		t.Errorf("Embed = %+v, want embed fallback", res.Embed)
+	src := res.Sources[0]
+	if src.Type != "dash" || src.Quality != "480p" || src.Codec != "hevc" || src.SizeBytes != 506849465 || !src.Proxied {
+		t.Fatalf("source = %+v", src)
+	}
+	claims, err := stream.NewSigner([]byte("test-signing-key-0123456789")).Verify(
+		strings.TrimPrefix(src.URL, "https://scraper.test/stream/"), stream.KindStream,
+	)
+	if err != nil || !claims.Playlist || claims.URL != "https://sbcdn7.hakunaymatata.com/dash/123_0_0_480_h265/index_web.mpd" || claims.Headers["Cookie"] != "Edge-Cache-Cookie=abc" {
+		t.Errorf("claims = (%+v, %v)", claims, err)
+	}
+	if res.Embed == nil || !strings.HasSuffix(res.Embed.URL, "/movie/550") {
+		t.Errorf("Embed = %+v", res.Embed)
 	}
 }
 

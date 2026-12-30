@@ -26,20 +26,35 @@ func NewLinker(signer *Signer, baseURL string, ttl time.Duration) *Linker {
 // StreamURL returns a signed URL that proxies rawURL with the given upstream
 // request headers.
 func (l *Linker) StreamURL(rawURL string, headers map[string]string) (string, error) {
-	return l.sign(KindStream, "stream", rawURL, headers)
+	return l.sign(KindStream, "stream", rawURL, headers, false)
+}
+
+// PlaylistURL returns a signed URL for an HLS/DASH playlist. The token may
+// also fetch relative children under the playlist's directory with the same
+// upstream headers.
+func (l *Linker) PlaylistURL(rawURL string, headers map[string]string) (string, error) {
+	return l.sign(KindStream, "stream", rawURL, headers, true)
 }
 
 // SubtitleURL returns a signed URL that serves rawURL as WebVTT.
 func (l *Linker) SubtitleURL(rawURL string) (string, error) {
-	return l.sign(KindSubtitle, "subtitle", rawURL, nil)
+	return l.sign(KindSubtitle, "subtitle", rawURL, nil, false)
 }
 
-func (l *Linker) sign(kind Kind, route, rawURL string, headers map[string]string) (string, error) {
+func (l *Linker) sign(kind Kind, route, rawURL string, headers map[string]string, playlist bool) (string, error) {
 	if l.ttl <= 0 {
 		return "", errors.New("stream: link ttl must be positive")
 	}
 	expires := l.signer.now().Add(l.ttl)
-	token, err := l.signer.Sign(kind, rawURL, headers, expires)
+	var (
+		token string
+		err   error
+	)
+	if playlist {
+		token, err = l.signer.SignPlaylist(rawURL, headers, expires)
+	} else {
+		token, err = l.signer.Sign(kind, rawURL, headers, expires)
+	}
 	if err != nil {
 		return "", err
 	}

@@ -39,6 +39,15 @@ func (tp *testProxy) streamToken(t *testing.T, rawURL string, headers map[string
 	return token
 }
 
+func (tp *testProxy) playlistToken(t *testing.T, rawURL string, headers map[string]string) string {
+	t.Helper()
+	token, err := tp.signer.SignPlaylist(rawURL, headers, tp.now.Add(time.Hour))
+	if err != nil {
+		t.Fatalf("sign playlist: %v", err)
+	}
+	return token
+}
+
 func (tp *testProxy) subtitleToken(t *testing.T, rawURL string) string {
 	t.Helper()
 	token, err := tp.signer.Sign(KindSubtitle, rawURL, nil, tp.now.Add(time.Hour))
@@ -318,5 +327,152 @@ func TestServeSubtitlePassesThroughVTTAndRejectsGarbage(t *testing.T) {
 	tp.proxy.ServeSubtitle(rec, httptest.NewRequest(http.MethodGet, "/subtitle/bad", nil), "bad")
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("invalid subtitle token status = %d, want 403", rec.Code)
+	}
+}
+
+func TestServePlaylistTokenUsesSameTokenForChildrenWithCookie(t *testing.T) {
+	var gotCookie, gotQuery, gotPath string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotCookie = r.Header.Get("Cookie")
+		gotQuery = r.URL.RawQuery
+		gotPath = r.URL.Path
+		switch r.URL.Path {
+		case "/hls/local.m3u8":
+			if r.Header.Get("Cookie") != "Edge-Cache-Cookie=abc" {
+				http.Error(w, "missing cookie", http.StatusForbidden)
+				return
+			}
+			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+			_, _ = io.WriteString(w, "#EXTM3U\n#EXTINF:10.0,\n3356-seg_00001.ts\n#EXT-X-ENDLIST\n")
+		case "/hls/3356-seg_00001.ts":
+			if r.Header.Get("Cookie") != "Edge-Cache-Cookie=abc" {
+				http.Error(w, "missing cookie", http.StatusForbidden)
+				return
+			}
+			w.Header().Set("Content-Type", "video/mp2t")
+			_, _ = io.WriteString(w, "SEGMENT")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+	tp := newTestProxy(t, upstream)
+	headers := map[string]string{
+		"Cookie":  "Edge-Cache-Cookie=abc",
+		"Referer": "https://cdn.example/",
+	}
+	token := tp.playlistToken(t, upstream.URL+"/hls/local.m3u8", headers)
+
+	req := httptest.NewRequest(http.MethodGet, "/stream/"+token, nil)
+	rec := httptest.NewRecorder()
+	tp.proxy.ServeStream(rec, req, token)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("manifest status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	if gotCookie != "Edge-Cache-Cookie=abc" {
+		t.Errorf("manifest upstream Cookie = %q", gotCookie)
+	}
+	lines := strings.Split(strings.TrimSpace(rec.Body.String()), "\n")
+	if len(lines) < 4 {
+		t.Fatalf("manifest body = %q", rec.Body.String())
+	}
+	segPath := lines[2]
+	wantPrefix := "/stream/" + token + "/"
+	if !strings.HasPrefix(segPath, wantPrefix) {
+		t.Fatalf("segment path = %q, want same-token prefix %q", segPath, wantPrefix)
+	}
+
+	// Fetch the child without the original query; cookie must be forwarded.
+	req = httptest.NewRequest(http.MethodGet, segPath+"?x=1", nil)
+	rec = httptest.NewRecorder()
+	tp.proxy.ServeStream(rec, req, token)
+	if rec.Code != http.StatusOK || rec.Body.String() != "SEGMENT" {
+		t.Fatalf("segment response = %d %q", rec.Code, rec.Body.String())
+	}
+	if gotPath != "/hls/3356-seg_00001.ts" || gotQuery != "x=1" || gotCookie != "Edge-Cache-Cookie=abc" {
+		t.Errorf("child upstream = path %q query %q cookie %q", gotPath, gotQuery, gotCookie)
+	}
+
+	// Plain stream tokens must not allow child paths.
+	plain := tp.streamToken(t, upstream.URL+"/video.mp4", nil)
+	req = httptest.NewRequest(http.MethodGet, "/stream/"+plain+"/anything.ts", nil)
+	rec = httptest.NewRecorder()
+	tp.proxy.ServeStream(rec, req, plain)
+	if rec.Code != http.StatusForbidden {
+		t.Errorf("non-playlist child status = %d, want 403", rec.Code)
+	}
+
+	// Path traversal is rejected.
+	req = httptest.NewRequest(http.MethodGet, "/stream/"+token+"/../secret", nil)
+	req.URL.RawPath = "/stream/" + token + "/%2e%2e/secret"
+	rec = httptest.NewRecorder()
+	tp.proxy.ServeStream(rec, req, token)
+	if rec.Code != http.StatusForbidden {
+		t.Errorf("traversal status = %d, want 403", rec.Code)
+	}
+}
+
+func TestServeStreamRewritesDASHMPDAndChildren(t *testing.T) {
+	const mpd = `<?xml version="1.0" encoding="utf-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static">
+  <Period id="0" start="PT0.0S">
+    <AdaptationSet id="0" contentType="video" bitstreamSwitching="true">
+      <Representation id="0" mimeType="video/mp4" codecs="hev1.1.6.L93.90" width="1154" height="480">
+        <SegmentTemplate timescale="1000000" duration="5000000" initialization="init-stream$RepresentationID$.m4s" media="chunk-stream$RepresentationID$-$Number%05d$.m4s" startNumber="1"></SegmentTemplate>
+      </Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>`
+	var gotCookie string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotCookie = r.Header.Get("Cookie")
+		if r.Header.Get("Cookie") != "Edge-Cache-Cookie=dash" {
+			http.Error(w, "missing cookie", http.StatusForbidden)
+			return
+		}
+		switch r.URL.Path {
+		case "/dash/index_web.mpd":
+			w.Header().Set("Content-Type", "application/dash+xml")
+			_, _ = io.WriteString(w, mpd)
+		case "/dash/init-stream0.m4s", "/dash/chunk-stream0-00001.m4s":
+			w.Header().Set("Content-Type", "application/octet-stream")
+			_, _ = io.WriteString(w, "DATA:"+r.URL.Path)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+	tp := newTestProxy(t, upstream)
+	token := tp.playlistToken(t, upstream.URL+"/dash/index_web.mpd", map[string]string{"Cookie": "Edge-Cache-Cookie=dash"})
+
+	req := httptest.NewRequest(http.MethodGet, "/stream/"+token, nil)
+	rec := httptest.NewRecorder()
+	tp.proxy.ServeStream(rec, req, token)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("MPD status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != dashXMLContentType {
+		t.Errorf("Content-Type = %q", ct)
+	}
+	body := rec.Body.String()
+	wantInit := `initialization="/stream/` + token + `/init-stream$RepresentationID$.m4s"`
+	wantMedia := `media="/stream/` + token + `/chunk-stream$RepresentationID$-$Number%05d$.m4s"`
+	if !strings.Contains(body, wantInit) || !strings.Contains(body, wantMedia) {
+		t.Errorf("rewritten MPD missing proxied templates:\n%s", body)
+	}
+	if !strings.Contains(body, `bitstreamSwitching="true"`) {
+		t.Errorf("non-URL attribute was rewritten:\n%s", body)
+	}
+
+	for _, child := range []string{"init-stream0.m4s", "chunk-stream0-00001.m4s"} {
+		req = httptest.NewRequest(http.MethodGet, "/stream/"+token+"/"+child, nil)
+		rec = httptest.NewRecorder()
+		tp.proxy.ServeStream(rec, req, token)
+		if rec.Code != http.StatusOK || !strings.HasPrefix(rec.Body.String(), "DATA:/dash/") {
+			t.Fatalf("child %s response = %d %q", child, rec.Code, rec.Body.String())
+		}
+		if gotCookie != "Edge-Cache-Cookie=dash" {
+			t.Errorf("child cookie = %q", gotCookie)
+		}
 	}
 }

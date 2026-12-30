@@ -10,9 +10,11 @@ import (
 var playlistURIAttr = regexp.MustCompile(`URI="([^"]+)"`)
 
 // rewritePlaylist rewrites every segment, variant, key, and map URI in an HLS
-// playlist to a signed /stream/{token} path. Relative references are resolved
-// against base (the final upstream playlist URL after redirects).
-func (p *Proxy) rewritePlaylist(body []byte, base *url.URL, headers map[string]string) ([]byte, error) {
+// playlist. References that stay inside the signed playlist's base directory
+// become relative paths under the same token; other references get their own
+// signed token. Relative references are resolved against base (the final
+// upstream playlist URL after redirects).
+func (p *Proxy) rewritePlaylist(body []byte, base *url.URL, token string, claims Claims) ([]byte, error) {
 	text := strings.TrimPrefix(string(body), "\ufeff")
 	text = strings.ReplaceAll(text, "\r\n", "\n")
 	text = strings.ReplaceAll(text, "\r", "\n")
@@ -32,7 +34,7 @@ func (p *Proxy) rewritePlaylist(body []byte, base *url.URL, headers map[string]s
 				if len(parts) != 2 {
 					return match
 				}
-				signed, ok := p.signPlaylistRef(parts[1], base, headers, expires)
+				signed, ok := p.proxyRef(parts[1], base, token, claims, expires)
 				if !ok {
 					return match
 				}
@@ -40,7 +42,7 @@ func (p *Proxy) rewritePlaylist(body []byte, base *url.URL, headers map[string]s
 			})
 			continue
 		}
-		if signed, ok := p.signPlaylistRef(line, base, headers, expires); ok {
+		if signed, ok := p.proxyRef(line, base, token, claims, expires); ok {
 			lines[i] = signed
 		}
 	}
@@ -49,7 +51,11 @@ func (p *Proxy) rewritePlaylist(body []byte, base *url.URL, headers map[string]s
 	return []byte(out), nil
 }
 
-func (p *Proxy) signPlaylistRef(ref string, base *url.URL, headers map[string]string, expires time.Time) (string, bool) {
+// proxyRef turns one playlist reference into a proxy URL. Same-origin
+// references inside the token's base directory reuse the playlist token
+// (keeping tokens small even when every segment needs the CDN cookie); other
+// references are signed as their own token.
+func (p *Proxy) proxyRef(ref string, base *url.URL, token string, claims Claims, expires time.Time) (string, bool) {
 	ref = strings.TrimSpace(ref)
 	if ref == "" {
 		return "", false
@@ -64,9 +70,62 @@ func (p *Proxy) signPlaylistRef(ref string, base *url.URL, headers map[string]st
 	}
 	absolute.Fragment = ""
 	absolute.RawFragment = ""
-	token, err := p.signer.Sign(KindStream, absolute.String(), headers, expires)
+
+	if claims.Playlist {
+		if rel, ok := relativeUnderBase(claims.URL, absolute); ok {
+			out := "/stream/" + token + "/" + rel
+			if absolute.RawQuery != "" {
+				out += "?" + absolute.RawQuery
+			}
+			return out, true
+		}
+	}
+
+	childToken, err := p.signer.sign(KindStream, absolute.String(), claims.Headers, expires, claims.Playlist)
 	if err != nil {
 		return "", false
 	}
-	return "/stream/" + token, true
+	return "/stream/" + childToken, true
+}
+
+// relativeUnderBase returns abs's path relative to the directory of tokenURL
+// when both share scheme/host and abs stays inside that directory.
+func relativeUnderBase(tokenRawURL string, abs *url.URL) (string, bool) {
+	tokenURL, err := url.Parse(tokenRawURL)
+	if err != nil {
+		return "", false
+	}
+	if !strings.EqualFold(tokenURL.Scheme, abs.Scheme) || !strings.EqualFold(tokenURL.Host, abs.Host) {
+		return "", false
+	}
+	baseEsc := baseDirURL(tokenURL).EscapedPath()
+	absEsc := abs.EscapedPath()
+	if !strings.HasPrefix(absEsc, baseEsc) || len(absEsc) <= len(baseEsc) {
+		return "", false
+	}
+	rel := strings.TrimPrefix(absEsc, baseEsc)
+	for _, seg := range strings.Split(rel, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return "", false
+		}
+	}
+	return rel, true
+}
+
+// baseDirURL returns the directory URL of u (path ending in "/", no query).
+func baseDirURL(u *url.URL) *url.URL {
+	dir := *u
+	dir.RawQuery = ""
+	dir.ForceQuery = false
+	dir.Fragment = ""
+	dir.RawFragment = ""
+	if !strings.HasSuffix(dir.Path, "/") {
+		if i := strings.LastIndex(dir.Path, "/"); i >= 0 {
+			dir.Path = dir.Path[:i+1]
+		} else {
+			dir.Path = "/"
+		}
+	}
+	dir.RawPath = ""
+	return &dir
 }

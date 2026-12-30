@@ -39,10 +39,11 @@ const maxTokenLength = 8192
 
 // Claims is the signed payload inside a stream/subtitle token.
 type Claims struct {
-	Kind    Kind              `json:"k"`
-	URL     string            `json:"u"`
-	Headers map[string]string `json:"h,omitempty"`
-	Expires int64             `json:"e"`
+	Kind     Kind              `json:"k"`
+	URL      string            `json:"u"`
+	Headers  map[string]string `json:"h,omitempty"`
+	Expires  int64             `json:"e"`
+	Playlist bool              `json:"pl,omitempty"`
 }
 
 // Signer creates and verifies HMAC-SHA256 signed tokens.
@@ -61,8 +62,23 @@ func NewSigner(key []byte) *Signer {
 // Sign validates the URL/headers and returns a URL-safe token
 // "<base64url(payload)>.<base64url(hmac)>".
 func (s *Signer) Sign(kind Kind, rawURL string, headers map[string]string, expires time.Time) (string, error) {
+	return s.sign(kind, rawURL, headers, expires, false)
+}
+
+// SignPlaylist signs a stream token that may reference relative child
+// resources under the playlist's directory (rewritten HLS/DASH playlists).
+// Only playlist tokens may carry an upstream Cookie header (Vidlink's CDN
+// requires its short-lived edge-cache cookie for playlists and segments).
+func (s *Signer) SignPlaylist(rawURL string, headers map[string]string, expires time.Time) (string, error) {
+	return s.sign(KindStream, rawURL, headers, expires, true)
+}
+
+func (s *Signer) sign(kind Kind, rawURL string, headers map[string]string, expires time.Time, playlist bool) (string, error) {
 	if kind != KindStream && kind != KindSubtitle {
 		return "", fmt.Errorf("stream: unsupported token kind %q", kind)
+	}
+	if playlist && kind != KindStream {
+		return "", errors.New("stream: playlist tokens must be stream tokens")
 	}
 	if _, err := httpx.ValidateURL(rawURL); err != nil {
 		return "", fmt.Errorf("stream: %w", err)
@@ -70,15 +86,16 @@ func (s *Signer) Sign(kind Kind, rawURL string, headers map[string]string, expir
 	if !expires.After(s.now()) {
 		return "", errors.New("stream: token expiry must be in the future")
 	}
-	safeHeaders, err := sanitizeHeaders(headers)
+	safeHeaders, err := sanitizeHeaders(headers, playlist)
 	if err != nil {
 		return "", fmt.Errorf("stream: %w", err)
 	}
 	payload, err := json.Marshal(Claims{
-		Kind:    kind,
-		URL:     rawURL,
-		Headers: safeHeaders,
-		Expires: expires.Unix(),
+		Kind:     kind,
+		URL:      rawURL,
+		Headers:  safeHeaders,
+		Expires:  expires.Unix(),
+		Playlist: playlist,
 	})
 	if err != nil {
 		return "", fmt.Errorf("stream: encode claims: %w", err)
@@ -119,13 +136,16 @@ func (s *Signer) Verify(token string, want Kind) (Claims, error) {
 	if claims.Kind != want {
 		return Claims{}, ErrInvalidToken
 	}
+	if claims.Playlist && claims.Kind != KindStream {
+		return Claims{}, ErrInvalidToken
+	}
 	if claims.Expires <= s.now().Unix() {
 		return Claims{}, ErrExpiredToken
 	}
 	if _, err := httpx.ValidateURL(claims.URL); err != nil {
 		return Claims{}, ErrInvalidToken
 	}
-	headers, err := sanitizeHeaders(claims.Headers)
+	headers, err := sanitizeHeaders(claims.Headers, claims.Playlist)
 	if err != nil {
 		return Claims{}, ErrInvalidToken
 	}
@@ -135,7 +155,9 @@ func (s *Signer) Verify(token string, want Kind) (Claims, error) {
 
 // deniedHeaders are never embedded in tokens or forwarded upstream. The proxy
 // controls Range and framing headers itself, and credentials must not appear
-// in URLs (claims are signed, not encrypted).
+// in URLs (claims are signed, not encrypted). Cookie is handled separately:
+// only signed playlist tokens may carry it, because Vidlink's CDN requires its
+// short-lived edge-cache cookie for HLS/DASH playlists and segments.
 var deniedHeaders = map[string]struct{}{
 	"Host":                {},
 	"Connection":          {},
@@ -150,10 +172,9 @@ var deniedHeaders = map[string]struct{}{
 	"Range":               {},
 	"Accept-Encoding":     {},
 	"Authorization":       {},
-	"Cookie":              {},
 }
 
-func sanitizeHeaders(in map[string]string) (map[string]string, error) {
+func sanitizeHeaders(in map[string]string, allowCookie bool) (map[string]string, error) {
 	if len(in) == 0 {
 		return nil, nil
 	}
@@ -167,6 +188,9 @@ func sanitizeHeaders(in map[string]string) (map[string]string, error) {
 		}
 		canonical := textproto.CanonicalMIMEHeaderKey(name)
 		if _, denied := deniedHeaders[canonical]; denied {
+			continue
+		}
+		if canonical == "Cookie" && !allowCookie {
 			continue
 		}
 		value = strings.TrimSpace(value)

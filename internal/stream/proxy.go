@@ -59,9 +59,10 @@ func NewProxy(client *http.Client, signer *Signer, streamTTL time.Duration, logg
 	}
 }
 
-// ServeStream handles GET/HEAD /stream/{token}: it verifies the signed claims
-// and proxies the upstream response. Range requests are forwarded for MP4;
-// HLS playlists are rewritten with fresh signed child URLs.
+// ServeStream handles GET/HEAD /stream/{token} and /stream/{token}/{path...}:
+// it verifies the signed claims and proxies the upstream response. Range
+// requests are forwarded for media segments/MP4; HLS and DASH manifests are
+// rewritten so every child resource goes through this proxy.
 func (p *Proxy) ServeStream(w http.ResponseWriter, r *http.Request, token string) {
 	claims, err := p.signer.Verify(token, KindStream)
 	if err != nil {
@@ -72,15 +73,67 @@ func (p *Proxy) ServeStream(w http.ResponseWriter, r *http.Request, token string
 		writeProxyError(w, http.StatusForbidden, code, "stream link is invalid or expired")
 		return
 	}
-	p.serveStream(w, r, claims)
+	upstreamURL, err := streamRequestURL(r, token, claims)
+	if err != nil {
+		writeProxyError(w, http.StatusForbidden, "invalid_token", "stream link is invalid or expired")
+		return
+	}
+	p.serveStream(w, r, claims, token, upstreamURL)
 }
 
-func (p *Proxy) serveStream(w http.ResponseWriter, r *http.Request, claims Claims) {
+// streamRequestURL resolves either the token's own URL or, for playlist
+// tokens, a relative child path under the playlist's directory.
+func streamRequestURL(r *http.Request, token string, claims Claims) (string, error) {
+	prefix := "/stream/" + token
+	escaped := r.URL.EscapedPath()
+	if escaped == prefix || escaped == prefix+"/" {
+		return claims.URL, nil
+	}
+	if !strings.HasPrefix(escaped, prefix+"/") {
+		return "", errors.New("request path does not match token")
+	}
+	if !claims.Playlist {
+		return "", errors.New("token does not allow child resources")
+	}
+	relEsc := strings.TrimPrefix(escaped, prefix+"/")
+	if relEsc == "" {
+		return claims.URL, nil
+	}
+	if strings.ContainsAny(relEsc, "\\\r\n\x00") {
+		return "", errors.New("invalid child path")
+	}
+	rel, err := url.Parse(relEsc)
+	if err != nil || rel.Scheme != "" || rel.Host != "" || rel.User != nil || rel.Opaque != "" {
+		return "", errors.New("invalid child path")
+	}
+	if strings.HasPrefix(rel.Path, "/") {
+		return "", errors.New("invalid child path")
+	}
+	for _, seg := range strings.Split(rel.Path, "/") {
+		if seg == "" || seg == "." || seg == ".." || strings.ContainsAny(seg, "\\\x00\r\n") {
+			return "", errors.New("invalid child path")
+		}
+	}
+	tokenURL, err := url.Parse(claims.URL)
+	if err != nil {
+		return "", errors.New("invalid token url")
+	}
+	rel.RawQuery = r.URL.RawQuery
+	rel.Fragment = ""
+	rel.RawFragment = ""
+	resolved := baseDirURL(tokenURL).ResolveReference(rel).String()
+	if _, err := httpx.ValidateURL(resolved); err != nil {
+		return "", errors.New("invalid child url")
+	}
+	return resolved, nil
+}
+
+func (p *Proxy) serveStream(w http.ResponseWriter, r *http.Request, claims Claims, token, upstreamURL string) {
 	method := http.MethodGet
 	if r.Method == http.MethodHead {
 		method = http.MethodHead
 	}
-	upReq, err := http.NewRequestWithContext(r.Context(), method, claims.URL, nil)
+	upReq, err := http.NewRequestWithContext(r.Context(), method, upstreamURL, nil)
 	if err != nil {
 		writeProxyError(w, http.StatusBadGateway, "upstream_error", "upstream media request failed")
 		return
@@ -103,14 +156,14 @@ func (p *Proxy) serveStream(w http.ResponseWriter, r *http.Request, claims Claim
 
 	resp, err := p.client.Do(upReq)
 	if err != nil {
-		p.logger.Warn("stream upstream request failed", "host", hostOnly(claims.URL), "error", err)
+		p.logger.Warn("stream upstream request failed", "host", hostOnly(upstreamURL), "error", err)
 		writeProxyError(w, http.StatusBadGateway, "upstream_unavailable", "upstream media is unavailable")
 		return
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		p.logger.Warn("stream upstream returned error", "host", hostOnly(claims.URL), "status", resp.StatusCode)
+		p.logger.Warn("stream upstream returned error", "host", hostOnly(upstreamURL), "status", resp.StatusCode)
 		writeProxyError(w, http.StatusBadGateway, "upstream_error", "upstream media request failed")
 		return
 	}
@@ -129,23 +182,29 @@ func (p *Proxy) serveStream(w http.ResponseWriter, r *http.Request, claims Claim
 			writeProxyError(w, http.StatusBadGateway, "upstream_error", "failed to read upstream playlist")
 			return
 		}
-		trimmed := bytes.TrimPrefix(body, []byte("\xef\xbb\xbf"))
+		trimmed := bytes.TrimSpace(bytes.TrimPrefix(body, []byte("\xef\xbb\xbf")))
 		if bytes.HasPrefix(trimmed, []byte("#EXTM3U")) {
-			rewritten, err := p.rewritePlaylist(body, finalURL, claims.Headers)
+			rewritten, err := p.rewritePlaylist(body, finalURL, token, claims)
 			if err != nil {
 				p.logger.Warn("rewrite playlist failed", "host", finalURL.Host, "error", err)
 				writeProxyError(w, http.StatusBadGateway, "upstream_error", "failed to rewrite upstream playlist")
 				return
 			}
-			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl; charset=utf-8")
-			w.Header().Set("Cache-Control", "no-store")
-			w.Header().Set("Content-Length", strconv.Itoa(len(rewritten)))
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write(rewritten)
+			writeManifest(w, "application/vnd.apple.mpegurl; charset=utf-8", rewritten)
 			return
 		}
-		// Upstream declared a playlist but returned something else; pass the
-		// already-buffered body through untouched.
+		if looksLikeMPD(trimmed) {
+			rewritten, err := p.rewriteMPD(body, finalURL, token, claims)
+			if err != nil {
+				p.logger.Warn("rewrite MPD failed", "host", finalURL.Host, "error", err)
+				writeProxyError(w, http.StatusBadGateway, "upstream_error", "failed to rewrite upstream manifest")
+				return
+			}
+			writeManifest(w, dashXMLContentType, rewritten)
+			return
+		}
+		// Upstream declared a manifest path but returned something else; pass
+		// the already-buffered body through untouched.
 		copyStreamHeaders(w.Header(), resp.Header)
 		w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 		w.WriteHeader(resp.StatusCode)
@@ -273,14 +332,30 @@ func isPlaylistCandidate(contentType string, finalURL *url.URL, rangeHeader stri
 	if rangeHeader != "" {
 		return false
 	}
-	if strings.Contains(strings.ToLower(contentType), "mpegurl") {
+	ct := strings.ToLower(contentType)
+	if strings.Contains(ct, "mpegurl") || strings.Contains(ct, "dash+xml") {
 		return true
 	}
 	if finalURL == nil {
 		return false
 	}
 	path := strings.ToLower(finalURL.Path)
-	return strings.HasSuffix(path, ".m3u8") || strings.HasSuffix(path, ".m3u")
+	return strings.HasSuffix(path, ".m3u8") || strings.HasSuffix(path, ".m3u") || strings.HasSuffix(path, ".mpd")
+}
+
+func looksLikeMPD(body []byte) bool {
+	if len(body) > 1024 {
+		body = body[:1024]
+	}
+	return bytes.Contains(bytes.ToLower(body), []byte("<mpd"))
+}
+
+func writeManifest(w http.ResponseWriter, contentType string, body []byte) {
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(body)
 }
 
 func hostOnly(raw string) string {

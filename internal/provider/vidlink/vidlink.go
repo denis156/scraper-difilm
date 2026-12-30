@@ -21,9 +21,12 @@ import (
 )
 
 const (
-	// playbackEnvironment asks Vidlink for the desktop MP4/quality response
-	// (instead of the dash-hevc or webkit DASH playlist responses).
-	playbackEnvironment = "standard"
+	// playbackEnvironment asks Vidlink for its best stream response. With
+	// "dash-hevc" Vidlink returns real DASH/HLS playlists for movies (with
+	// upstream headers) and proxied MP4 qualities for TV episodes. The
+	// "standard" environment instead serves decoy HTML landing pages for
+	// movies.
+	playbackEnvironment = "dash-hevc"
 	defaultBaseURL      = "https://vidlink.pro"
 	maxAPIResponseBytes = 2 << 20
 	maxAttempts         = 2
@@ -89,8 +92,17 @@ type apiStream struct {
 	Captions        []apiCaption          `json:"captions"`
 	Playlist        string                `json:"playlist"`
 	PlaylistHeaders map[string]string     `json:"playlistHeaders"`
+	PlaybackMeta    *apiPlaybackMetadata  `json:"playbackMetadata"`
 	RequiresProxy   bool                  `json:"requiresProxy"`
 	Flags           []string              `json:"flags"`
+}
+
+type apiPlaybackMetadata struct {
+	Format      string      `json:"format"`
+	CodecName   string      `json:"codecName"`
+	Resolutions []flexInt64 `json:"resolutions"`
+	Size        flexInt64   `json:"size"`
+	Duration    flexInt64   `json:"duration"`
 }
 
 type apiQuality struct {
@@ -170,7 +182,7 @@ func (p *Provider) Fetch(ctx context.Context, media provider.Media) (*provider.R
 		Season:    media.Season,
 		Episode:   media.Episode,
 		SourceID:  resp.SourceID,
-		Sources:   make([]provider.Source, 0, len(resp.Stream.Qualities)),
+		Sources:   make([]provider.Source, 0, len(resp.Stream.Qualities)+1),
 		Subtitles: make([]provider.Subtitle, 0, len(resp.Stream.Captions)),
 		Embed: &provider.Embed{
 			Type: "iframe",
@@ -212,7 +224,12 @@ func (p *Provider) Fetch(ctx context.Context, media provider.Media) (*provider.R
 			Proxied:   proxied,
 		}
 		if proxied {
-			link, err := p.linker.StreamURL(u.String(), q.Headers)
+			var link string
+			if typ == "hls" {
+				link, err = p.linker.PlaylistURL(u.String(), q.Headers)
+			} else {
+				link, err = p.linker.StreamURL(u.String(), q.Headers)
+			}
 			if err != nil {
 				continue
 			}
@@ -227,19 +244,12 @@ func (p *Provider) Fetch(ctx context.Context, media provider.Media) (*provider.R
 		result.Sources = append(result.Sources, r.source)
 	}
 
-	// HLS playlist field (rare in the standard environment, but supported if
-	// Vidlink returns one). DASH playlists are intentionally skipped: the
-	// proxy cannot rewrite MPDs, so the client should use the embed fallback.
-	if len(result.Sources) == 0 && isHLSStream(resp.Stream) {
-		if u, ok := allowedStreamURL(resp.Stream.Playlist); ok {
-			if link, err := p.linker.StreamURL(u.String(), resp.Stream.PlaylistHeaders); err == nil {
-				result.Sources = append(result.Sources, provider.Source{
-					URL:     link,
-					Type:    "hls",
-					Quality: "auto",
-					Proxied: true,
-				})
-			}
+	// HLS/DASH manifests from Vidlink's playlist field: movies use these
+	// (HLS for some titles, HEVC DASH for others), with short-lived CDN
+	// headers that must be kept inside the signed playlist token.
+	if len(result.Sources) == 0 {
+		if src, ok := p.playlistSource(resp.Stream); ok {
+			result.Sources = append(result.Sources, src)
 		}
 	}
 
@@ -268,16 +278,64 @@ func (p *Provider) Fetch(ctx context.Context, media provider.Media) (*provider.R
 	return result, nil
 }
 
-func isHLSStream(stream *apiStream) bool {
-	if stream.Playlist == "" {
-		return false
+// playlistSource converts Vidlink's stream.playlist (HLS or DASH manifest)
+// into a proxied source. The playlist token carries upstream headers such as
+// the CDN's short-lived edge-cache Cookie and also authorizes relative child
+// requests rewritten by the stream proxy.
+func (p *Provider) playlistSource(stream *apiStream) (provider.Source, bool) {
+	raw := strings.TrimSpace(stream.Playlist)
+	if raw == "" {
+		return provider.Source{}, false
 	}
+	u, ok := allowedStreamURL(raw)
+	if !ok {
+		return provider.Source{}, false
+	}
+	kind := playlistKind(stream, u)
+	if kind == "" {
+		return provider.Source{}, false
+	}
+	link, err := p.linker.PlaylistURL(u.String(), stream.PlaylistHeaders)
+	if err != nil {
+		return provider.Source{}, false
+	}
+	src := provider.Source{
+		URL:     link,
+		Type:    kind,
+		Quality: "auto",
+		Proxied: true,
+	}
+	if meta := stream.PlaybackMeta; meta != nil {
+		src.Codec = strings.ToLower(strings.TrimSpace(meta.CodecName))
+		src.SizeBytes = int64(meta.Size)
+		var maxHeight int64
+		for _, r := range meta.Resolutions {
+			if int64(r) > maxHeight && r > 0 && r <= 100_000 {
+				maxHeight = int64(r)
+			}
+		}
+		if maxHeight > 0 {
+			src.Quality = strconv.FormatInt(maxHeight, 10) + "p"
+		}
+	}
+	return src, true
+}
+
+func playlistKind(stream *apiStream, u *url.URL) string {
 	delivery := strings.ToLower(strings.TrimSpace(stream.DeliveryType))
 	typ := strings.ToLower(strings.TrimSpace(stream.Type))
-	if delivery == "dash" || typ == "dash" {
-		return false
+	format := ""
+	if stream.PlaybackMeta != nil {
+		format = strings.ToLower(strings.TrimSpace(stream.PlaybackMeta.Format))
 	}
-	return delivery == "hls" || typ == "hls"
+	path := strings.ToLower(u.Path)
+	if delivery == "dash" || typ == "dash" || format == "dash" || strings.HasSuffix(path, ".mpd") {
+		return "dash"
+	}
+	if delivery == "hls" || typ == "hls" || format == "hls" || strings.HasSuffix(path, ".m3u8") || strings.HasSuffix(path, ".m3u") {
+		return "hls"
+	}
+	return ""
 }
 
 func (p *Provider) apiURL(media provider.Media) (string, error) {
@@ -377,7 +435,7 @@ func allowedStreamURL(raw string) (*url.URL, bool) {
 		return nil, false
 	}
 	host := strings.ToLower(u.Hostname())
-	for _, decoy := range []string{"fzmovies.net", "fzmovies.cms"} {
+	for _, decoy := range []string{"fzmovies.net", "fzmovies.cms", "ailok.pe"} {
 		if host == decoy || strings.HasSuffix(host, "."+decoy) {
 			return nil, false
 		}

@@ -50,13 +50,14 @@ func (m Media) Key() string {
 // Linker turns raw upstream URLs into signed URLs served by this scraper.
 type Linker interface {
 	StreamURL(rawURL string, headers map[string]string) (string, error)
+	PlaylistURL(rawURL string, headers map[string]string) (string, error)
 	SubtitleURL(rawURL string) (string, error)
 }
 
 // Source is one playable stream.
 type Source struct {
 	URL       string `json:"url"`
-	Type      string `json:"type"`    // "mp4" or "hls"
+	Type      string `json:"type"`    // "mp4", "hls", or "dash"
 	Quality   string `json:"quality"` // e.g. "1080p" or "auto"
 	Codec     string `json:"codec,omitempty"`
 	SizeBytes int64  `json:"sizeBytes,omitempty"`

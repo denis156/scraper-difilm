@@ -53,6 +53,36 @@ func TestSignAndVerify(t *testing.T) {
 	}
 }
 
+func TestSignPlaylistAllowsCookie(t *testing.T) {
+	s := NewSigner([]byte("0123456789abcdef0123456789abcdef"))
+	fixed := time.Unix(1_800_000_000, 0)
+	s.now = func() time.Time { return fixed }
+
+	token, err := s.SignPlaylist("https://cdn.example.com/hls/index.m3u8", map[string]string{
+		"cookie":  "Edge-Cache-Cookie=abc",
+		"referer": "https://cdn.example.com/",
+		"range":   "bytes=0-1", // denied
+	}, fixed.Add(time.Hour))
+	if err != nil {
+		t.Fatalf("SignPlaylist: %v", err)
+	}
+	claims, err := s.Verify(token, KindStream)
+	if err != nil {
+		t.Fatalf("Verify: %v", err)
+	}
+	if !claims.Playlist || claims.Headers["Cookie"] != "Edge-Cache-Cookie=abc" || claims.Headers["Referer"] != "https://cdn.example.com/" {
+		t.Errorf("claims = %+v", claims)
+	}
+	if _, ok := claims.Headers["Range"]; ok {
+		t.Errorf("Range header must be denied: %v", claims.Headers)
+	}
+
+	// Subtitle tokens can never carry playlist privileges/Cookie.
+	if _, err := s.Sign(KindSubtitle, "https://cdn.example.com/sub.srt", map[string]string{"cookie": "x=1"}, fixed.Add(time.Hour)); err != nil {
+		t.Fatalf("Sign subtitle: %v", err)
+	}
+}
+
 func TestSignRejectsInvalidInput(t *testing.T) {
 	s := NewSigner([]byte("0123456789abcdef0123456789abcdef"))
 	future := time.Now().Add(time.Hour)
