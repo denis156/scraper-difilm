@@ -1,8 +1,10 @@
 package stream
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"io"
@@ -35,6 +37,9 @@ var copyBufPool = sync.Pool{
 // /staticp/<ck>/<Q>/<code>-<hex>.jpg where the number of leading image bytes is
 // parseInt(hex, 16) - parseInt(ck[:7], 16).
 var vidsrcStaticpRE = regexp.MustCompile(`^/staticp/([0-9a-f]{32})/[0-9a-f]{32}/[A-Za-z0-9_-]{22}-([0-9a-f]{1,10})\.jpg$`)
+
+// pngSignature identifies PNG-wrapped segments used by some Vidrock sources.
+var pngSignature = []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}
 
 // Proxy serves signed stream and subtitle tokens. It streams media bodies
 // without buffering, rewrites HLS playlists so every child URI is signed, and
@@ -259,11 +264,88 @@ func (p *Proxy) serveStream(w http.ResponseWriter, r *http.Request, claims Claim
 		return
 	}
 
+	if shouldSniffSegment(resp.Header.Get("Content-Type"), finalURL, method, rangeHeader) {
+		reader := bufio.NewReaderSize(resp.Body, 4096)
+		prefix, _ := reader.Peek(256)
+		if offset, length, ok := pngTSChunk(prefix); ok {
+			if _, err := reader.Discard(int(offset)); err != nil {
+				p.logger.Warn("skip png prefix failed", "host", finalURL.Host, "error", err)
+				writeProxyError(w, http.StatusBadGateway, "upstream_error", "upstream media request failed")
+				return
+			}
+			copyStreamHeaders(w.Header(), resp.Header)
+			w.Header().Set("Content-Type", "video/mp2t")
+			w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
+			w.Header().Del("Content-Range")
+			w.Header().Del("Accept-Ranges")
+			w.Header().Del("ETag")
+			w.WriteHeader(http.StatusOK)
+			if _, err := io.CopyN(w, reader, length); err != nil && !errors.Is(err, context.Canceled) {
+				p.logger.Debug("stream copy ended", "host", finalURL.Host, "error", err)
+			}
+			return
+		}
+		if len(prefix) > 0 && prefix[0] == 0x47 {
+			copyStreamHeaders(w.Header(), resp.Header)
+			w.Header().Set("Content-Type", "video/mp2t")
+			w.WriteHeader(resp.StatusCode)
+			if err := copyBody(w, reader); err != nil && !errors.Is(err, context.Canceled) {
+				p.logger.Debug("stream copy ended", "host", finalURL.Host, "error", err)
+			}
+			return
+		}
+		copyStreamHeaders(w.Header(), resp.Header)
+		w.WriteHeader(resp.StatusCode)
+		if err := copyBody(w, reader); err != nil && !errors.Is(err, context.Canceled) {
+			p.logger.Debug("stream copy ended", "host", finalURL.Host, "error", err)
+		}
+		return
+	}
+
 	copyStreamHeaders(w.Header(), resp.Header)
 	w.WriteHeader(resp.StatusCode)
 	if err := copyBody(w, resp.Body); err != nil && !errors.Is(err, context.Canceled) {
 		p.logger.Debug("stream copy ended", "host", finalURL.Host, "error", err)
 	}
+}
+
+// shouldSniffSegment reports whether a media response may be an image-wrapped
+// MPEG-TS segment (Vidrock uses .png/.jpg URLs and image MIME types for TS).
+func shouldSniffSegment(contentType string, finalURL *url.URL, method, rangeHeader string) bool {
+	if method != http.MethodGet || rangeHeader != "" {
+		return false
+	}
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(contentType)), "image/") {
+		return true
+	}
+	if finalURL == nil {
+		return false
+	}
+	path := strings.ToLower(finalURL.Path)
+	return strings.HasSuffix(path, ".jpg") || strings.HasSuffix(path, ".jpeg") || strings.HasSuffix(path, ".png")
+}
+
+// pngTSChunk extracts the TS payload range from Vidrock's PNG wrapper: a small
+// animated-PNG skeleton whose custom tsDa chunk contains the MPEG-TS bytes.
+func pngTSChunk(prefix []byte) (int64, int64, bool) {
+	if len(prefix) < len(pngSignature) || !bytes.Equal(prefix[:len(pngSignature)], pngSignature) {
+		return 0, 0, false
+	}
+	offset := int64(len(pngSignature))
+	for offset+8 <= int64(len(prefix)) && offset <= 1<<20 {
+		i := int(offset)
+		length := int64(binary.BigEndian.Uint32(prefix[i : i+4]))
+		chunkType := string(prefix[i+4 : i+8])
+		dataStart := offset + 8
+		if chunkType == "tsDa" {
+			if length <= 0 || length > 1<<30 {
+				return 0, 0, false
+			}
+			return dataStart, length, true
+		}
+		offset = dataStart + length + 4 // data + CRC
+	}
+	return 0, 0, false
 }
 
 // photoOffset returns the number of leading image bytes to strip from a

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -531,6 +532,56 @@ func TestServeStreamVidsrcPlaylistTokenAndPhotoSegments(t *testing.T) {
 	}
 	if rec.Header().Get("Content-Length") != "" && rec.Header().Get("Content-Length") != "8" {
 		t.Errorf("segment HEAD Content-Length = %q", rec.Header().Get("Content-Length"))
+	}
+}
+
+func TestServeStreamExtractsVidrockImageWrappedTS(t *testing.T) {
+	tsBytes := []byte(strings.Repeat("\x47\x40\x00\x30", 100))
+	// Animated-PNG skeleton with a custom tsDa chunk holding the MPEG-TS bytes.
+	pngBody := append([]byte{}, pngSignature...)
+	pngBody = append(pngBody, 0, 0, 0, 13, 'I', 'H', 'D', 'R')
+	pngBody = append(pngBody, make([]byte, 13+4)...)
+	tsLen := len(tsBytes)
+	pngBody = append(pngBody,
+		byte(tsLen>>24), byte(tsLen>>16), byte(tsLen>>8), byte(tsLen),
+		't', 's', 'D', 'a',
+	)
+	pngBody = append(pngBody, tsBytes...)
+	pngBody = append(pngBody, 0, 0, 0, 0)             // tsDa CRC
+	pngBody = append(pngBody, 0, 0, 0, 0, 'I', 'E', 'N', 'D', 0xae, 0x42, 0x60, 0x82)
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/seg.png":
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(pngBody)
+		case "/seg.jpg":
+			w.Header().Set("Content-Type", "image/jpeg")
+			_, _ = w.Write(tsBytes)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+	tp := newTestProxy(t, upstream)
+
+	for _, path := range []string{"/seg.png", "/seg.jpg"} {
+		token := tp.streamToken(t, upstream.URL+path, map[string]string{"Origin": "https://vidrock.to"})
+		req := httptest.NewRequest(http.MethodGet, "/stream/"+token, nil)
+		rec := httptest.NewRecorder()
+		tp.proxy.ServeStream(rec, req, token)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s status = %d body=%s", path, rec.Code, rec.Body.String())
+		}
+		if ct := rec.Header().Get("Content-Type"); ct != "video/mp2t" {
+			t.Errorf("%s Content-Type = %q", path, ct)
+		}
+		if got := rec.Body.Bytes(); string(got) != string(tsBytes) {
+			t.Errorf("%s body = %d bytes, want %d TS bytes", path, len(got), len(tsBytes))
+		}
+		if want := strconv.Itoa(len(tsBytes)); rec.Header().Get("Content-Length") != want {
+			t.Errorf("%s Content-Length = %q, want %s", path, rec.Header().Get("Content-Length"), want)
+		}
 	}
 }
 
