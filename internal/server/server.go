@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"regexp"
 	"runtime/debug"
 	"strconv"
 	"strings"
@@ -130,13 +131,25 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok", "service": "scraper-difilm"})
 }
 
+var languageRE = regexp.MustCompile(`^[a-z]{2,3}$`)
+
+// languageParam reads the optional TMDB original_language code (e.g. "ja").
+// Invalid values are ignored so older clients keep working.
+func languageParam(r *http.Request) string {
+	lang := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("lang")))
+	if !languageRE.MatchString(lang) {
+		return ""
+	}
+	return lang
+}
+
 func (s *Server) handleMovie(w http.ResponseWriter, r *http.Request) {
 	id, ok := parseIntParam(r.PathValue("id"), 1, maxTMDBID)
 	if !ok {
 		writeError(w, http.StatusBadRequest, "invalid_id", "movie id must be a positive integer")
 		return
 	}
-	s.serveMedia(w, r, provider.Media{Type: "movie", TMDBID: id})
+	s.serveMedia(w, r, provider.Media{Type: "movie", TMDBID: id, Language: languageParam(r)})
 }
 
 func (s *Server) handleTV(w http.ResponseWriter, r *http.Request) {
@@ -155,7 +168,7 @@ func (s *Server) handleTV(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_episode", "episode must be a positive integer")
 		return
 	}
-	s.serveMedia(w, r, provider.Media{Type: "tv", TMDBID: id, Season: season, Episode: episode})
+	s.serveMedia(w, r, provider.Media{Type: "tv", TMDBID: id, Season: season, Episode: episode, Language: languageParam(r)})
 }
 
 func (s *Server) selectProvider(r *http.Request) (provider.Provider, error) {

@@ -87,9 +87,74 @@ type apiSource struct {
 }
 
 type candidate struct {
-	name   string
-	rawURL string
-	typ    string
+	name     string
+	rawURL   string
+	typ      string
+	language string
+}
+
+// languageAliases maps Vidrock's display language names to TMDB/ISO 639-1
+// codes. Multiple names can map to the same code (e.g. Mandarin/Cantonese).
+var languageAliases = map[string]string{
+	"arabic":     "ar",
+	"bengali":    "bn",
+	"cantonese":  "zh",
+	"chinese":    "zh",
+	"czech":      "cs",
+	"danish":     "da",
+	"dutch":      "nl",
+	"english":    "en",
+	"filipino":   "tl",
+	"finnish":    "fi",
+	"french":     "fr",
+	"german":     "de",
+	"greek":      "el",
+	"hebrew":     "he",
+	"hindi":      "hi",
+	"hungarian":  "hu",
+	"indonesian": "id",
+	"italian":    "it",
+	"japanese":   "ja",
+	"korean":     "ko",
+	"malay":      "ms",
+	"mandarin":   "zh",
+	"norwegian":  "no",
+	"persian":    "fa",
+	"polish":     "pl",
+	"portuguese": "pt",
+	"punjabi":    "pa",
+	"romanian":   "ro",
+	"russian":    "ru",
+	"spanish":    "es",
+	"swedish":    "sv",
+	"tagalog":    "tl",
+	"tamil":      "ta",
+	"telugu":     "te",
+	"thai":       "th",
+	"turkish":    "tr",
+	"ukrainian":  "uk",
+	"urdu":       "ur",
+	"vietnamese": "vi",
+}
+
+func normalizeLanguageCode(code string) string {
+	code = strings.ToLower(strings.TrimSpace(code))
+	if i := strings.IndexByte(code, '-'); i > 0 {
+		code = code[:i]
+	}
+	switch code {
+	case "cn":
+		return "zh"
+	case "nb", "nn":
+		return "no"
+	case "iw":
+		return "he"
+	}
+	return code
+}
+
+func languageCode(name string) string {
+	return languageAliases[strings.ToLower(strings.TrimSpace(name))]
 }
 
 // Fetch resolves media to signed proxy URLs. Provider subtitles are
@@ -147,10 +212,24 @@ func (p *Provider) Fetch(ctx context.Context, media provider.Media) (*provider.R
 			continue
 		}
 		seenURL[u.String()] = struct{}{}
-		candidates = append(candidates, candidate{name: name, rawURL: u.String(), typ: typ})
+		candidates = append(candidates, candidate{
+			name:     name,
+			rawURL:   u.String(),
+			typ:      typ,
+			language: strings.TrimSpace(entry.Language),
+		})
 	}
 	if len(candidates) == 0 {
 		return nil, provider.ErrNoSources
+	}
+
+	// Prefer sources matching TMDB's original_language so the default source
+	// uses the original audio instead of whichever server sorts first.
+	if wanted := normalizeLanguageCode(media.Language); wanted != "" {
+		sort.SliceStable(candidates, func(i, j int) bool {
+			return languageCode(candidates[i].language) == wanted &&
+				languageCode(candidates[j].language) != wanted
+		})
 	}
 
 	sources := make([]provider.Source, 0, len(candidates))
@@ -166,11 +245,16 @@ func (p *Provider) Fetch(ctx context.Context, media provider.Media) (*provider.R
 		if err != nil {
 			continue
 		}
+		quality := "auto (" + c.name + ")"
+		if c.language != "" {
+			quality = "auto (" + c.name + " · " + c.language + ")"
+		}
 		sources = append(sources, provider.Source{
-			URL:     link,
-			Type:    c.typ,
-			Quality: "auto (" + c.name + ")",
-			Proxied: true,
+			URL:      link,
+			Type:     c.typ,
+			Quality:  quality,
+			Language: c.language,
+			Proxied:  true,
 		})
 	}
 	if len(sources) == 0 {

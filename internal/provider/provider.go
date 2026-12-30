@@ -15,10 +15,11 @@ var ErrNoSources = errors.New("no sources available")
 
 // Media identifies one movie or one TV episode by TMDB ID.
 type Media struct {
-	Type    string // "movie" or "tv"
-	TMDBID  int
-	Season  int // TV only, 1-based
-	Episode int // TV only, 1-based
+	Type     string // "movie" or "tv"
+	TMDBID   int
+	Season   int    // TV only, 1-based
+	Episode  int    // TV only, 1-based
+	Language string // optional TMDB original_language code used to prefer original-language sources
 }
 
 // IsTV reports whether the media is a TV episode.
@@ -41,10 +42,14 @@ func (m Media) Valid() bool {
 
 // Key returns the cache key for the media.
 func (m Media) Key() string {
+	key := fmt.Sprintf("movie:%d", m.TMDBID)
 	if m.IsTV() {
-		return fmt.Sprintf("tv:%d:%d:%d", m.TMDBID, m.Season, m.Episode)
+		key = fmt.Sprintf("tv:%d:%d:%d", m.TMDBID, m.Season, m.Episode)
 	}
-	return fmt.Sprintf("movie:%d", m.TMDBID)
+	if m.Language != "" {
+		return key + ":" + m.Language
+	}
+	return key
 }
 
 // Linker turns raw upstream URLs into signed URLs served by this scraper.
@@ -59,6 +64,7 @@ type Source struct {
 	URL       string `json:"url"`
 	Type      string `json:"type"`    // "mp4", "hls", or "dash"
 	Quality   string `json:"quality"` // e.g. "1080p" or "auto"
+	Language  string `json:"language,omitempty"`
 	Codec     string `json:"codec,omitempty"`
 	SizeBytes int64  `json:"sizeBytes,omitempty"`
 	Proxied   bool   `json:"proxied"`

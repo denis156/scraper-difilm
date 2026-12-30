@@ -141,7 +141,7 @@ func TestFetchMovie(t *testing.T) {
 	}{
 		{"hls", "auto (Alpha)", "/hls/alpha.m3u8?x=1", true},
 		{"mp4", "auto (Movie)", "/files/movie.mp4", false},
-		{"hls", "auto (Zeta)", "/hls/zeta.m3u8", true},
+		{"hls", "auto (Zeta · English)", "/hls/zeta.m3u8", true},
 	}
 	for i, w := range want {
 		src := res.Sources[i]
@@ -161,6 +161,55 @@ func TestFetchMovie(t *testing.T) {
 		if claims.Headers["Origin"] != srv.URL {
 			t.Errorf("claims[%d] Origin = %q", i, claims.Headers["Origin"])
 		}
+	}
+}
+
+func TestFetchPrefersOriginalLanguage(t *testing.T) {
+	var srvURL string
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/movie/129" {
+			http.NotFound(w, r)
+			return
+		}
+		enc := func(raw string) string { return encryptSourceURL(t, raw) }
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"Astra": map[string]any{"url": enc(srvURL + "/hls/astra.m3u8"), "type": "hls", "language": "English"},
+			"Elara": map[string]any{"url": enc(srvURL + "/hls/elara.m3u8"), "type": "hls", "language": "Hindi"},
+			"Vega":  map[string]any{"url": enc(srvURL + "/hls/vega.m3u8"), "type": "hls", "language": "Japanese"},
+		})
+	})
+	p, srv, _ := newTestProvider(t, handler)
+	defer srv.Close()
+	srvURL = srv.URL
+
+	res, err := p.Fetch(context.Background(), provider.Media{Type: "movie", TMDBID: 129, Language: "ja"})
+	if err != nil {
+		t.Fatalf("Fetch: %v", err)
+	}
+	if len(res.Sources) != 3 {
+		t.Fatalf("sources = %+v, want 3", res.Sources)
+	}
+	// Japanese (original) first, then the rest in name order.
+	want := []string{
+		"auto (Vega · Japanese)",
+		"auto (Astra · English)",
+		"auto (Elara · Hindi)",
+	}
+	for i, quality := range want {
+		if res.Sources[i].Quality != quality {
+			t.Errorf("source[%d].Quality = %q, want %q", i, res.Sources[i].Quality, quality)
+		}
+	}
+	if res.Sources[0].Language != "Japanese" {
+		t.Errorf("source[0].Language = %q", res.Sources[0].Language)
+	}
+
+	// Chinese aliases from TMDB ("cn") match Vidrock's "Chinese"/"Mandarin".
+	if got := normalizeLanguageCode("cn"); got != "zh" {
+		t.Errorf("normalizeLanguageCode(cn) = %q, want zh", got)
+	}
+	if languageCode("Mandarin") != "zh" {
+		t.Errorf("languageCode(Mandarin) = %q, want zh", languageCode("Mandarin"))
 	}
 }
 

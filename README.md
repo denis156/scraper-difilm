@@ -11,7 +11,8 @@ untuk VPS 1 vCPU / 1 GB RAM.
 
 - `GET /api/v1/movie/{tmdbId}` dan `GET /api/v1/tv/{tmdbId}/seasons/{s}/episodes/{e}`
   dengan query opsional `?provider=vidlink` (default), `?provider=vidsrc`,
-  atau `?provider=vidrock`
+  atau `?provider=vidrock`, serta `?lang=<kode TMDB>` (mis. `ja`) untuk
+  memprioritaskan sumber berbahasa asli (dipakai Provider 3 / Vidrock)
 - Auth API key (`X-API-Key` atau `Authorization: Bearer`) untuk endpoint API
 - Cache in-memory + singleflight (error tidak di-cache), header `X-Cache: HIT|MISS`
 - URL stream/subtitle bertanda tangan HMAC-SHA256 dan kedaluwarsa
@@ -57,9 +58,9 @@ curl -H "Authorization: Bearer $SCRAPER_API_KEY" \
 curl -H "X-API-Key: $SCRAPER_API_KEY" \
   "http://localhost:8080/api/v1/movie/550?provider=vidsrc"
 
-# Provider ketiga (vidrock)
+# Provider ketiga (vidrock), prioritaskan sumber berbahasa asli (Jepang)
 curl -H "X-API-Key: $SCRAPER_API_KEY" \
-  "http://localhost:8080/api/v1/movie/550?provider=vidrock"
+  "http://localhost:8080/api/v1/movie/129?provider=vidrock&lang=ja"
 ```
 
 ## Konfigurasi
@@ -109,7 +110,8 @@ Semua lewat environment variable (lihat `.env.example`).
 }
 ```
 
-- `sources` diurutkan dari kualitas tertinggi. `proxied: false` berarti URL
+- `sources` diurutkan dari kualitas tertinggi; sumber bisa membawa field
+  opsional `language` (nama bahasa dari provider). `proxied: false` berarti URL
   upstream dipakai langsung oleh player (tanpa header tambahan).
 - `sources` bisa kosong (`[]`) sementara `embed` tetap terisi — misalnya saat
   Vidlink hanya mengembalikan URL decoy/DASH. Player sebaiknya memakai `embed`
@@ -174,7 +176,11 @@ stream/subtitle.
    player (tanpa WASM/browser).
 3. URL hasil dekripsi ditandatangani lewat `/stream` dengan header
    `Origin: {base}` (sebagian host menolak tanpa Origin). Sumber HLS memakai
-   playlist proxy; MP4 memakai stream proxy. Urutan sumber mengikuti nama server.
+   playlist proxy; MP4 memakai stream proxy. Tanpa `?lang=`, urutan sumber
+   mengikuti nama server. Bila `?lang=` cocok dengan `language` salah satu
+   server (mis. `ja` → `Japanese`), sumber itu dipindah ke urutan pertama
+   sehingga default memutar bahasa asli; sumber lain tetap tersedia di daftar
+   kualitas. Field `language` pada source dan label kualitas ikut diisi.
 4. Proxy segmen menormalkan segmen yang menyamar sebagai gambar: MPEG-TS yang
    dibungkus PNG berisi chunk `tsDa` diekstrak isinya, dan file `.jpg`/`.png`
    berisi TS mentah (`0x47`) disajikan sebagai `video/mp2t`.

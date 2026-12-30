@@ -163,6 +163,26 @@ func TestAuthValidationAndCache(t *testing.T) {
 		t.Errorf("tv media = %+v", gotMedia[1])
 	}
 
+	// Optional original language param is validated and passed to the provider.
+	rec = do(http.MethodGet, "/api/v1/movie/155?lang=ja", "X-API-Key", testAPIKey)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("lang movie = %d %s", rec.Code, rec.Body.String())
+	}
+	if fp.calls.Load() != 3 || len(gotMedia) != 3 || gotMedia[2].Language != "ja" {
+		t.Fatalf("lang media = %+v calls=%d", gotMedia, fp.calls.Load())
+	}
+	rec = do(http.MethodGet, "/api/v1/movie/155?lang=ja", "X-API-Key", testAPIKey)
+	if rec.Code != http.StatusOK || rec.Header().Get("X-Cache") != "HIT" || fp.calls.Load() != 3 {
+		t.Fatalf("cached lang movie = %d X-Cache=%q calls=%d", rec.Code, rec.Header().Get("X-Cache"), fp.calls.Load())
+	}
+	rec = do(http.MethodGet, "/api/v1/movie/155?lang=INVALID!", "X-API-Key", testAPIKey)
+	if rec.Code != http.StatusOK || rec.Header().Get("X-Cache") != "HIT" {
+		t.Fatalf("invalid lang should fall back to no-lang cache: %d X-Cache=%q", rec.Code, rec.Header().Get("X-Cache"))
+	}
+	if len(gotMedia) != 3 {
+		t.Fatalf("invalid lang triggered provider calls: %+v", gotMedia)
+	}
+
 	validation := []struct {
 		path string
 		code string
@@ -178,7 +198,7 @@ func TestAuthValidationAndCache(t *testing.T) {
 			t.Errorf("%s = %d %s, want 400 %s", tc.path, rec.Code, rec.Body.String(), tc.code)
 		}
 	}
-	if fp.calls.Load() != 2 {
+	if fp.calls.Load() != 3 {
 		t.Errorf("validation triggered provider calls: %d", fp.calls.Load())
 	}
 }
