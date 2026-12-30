@@ -178,8 +178,9 @@ stream/subtitle.
 4. Proxy segmen menormalkan segmen yang menyamar sebagai gambar: MPEG-TS yang
    dibungkus PNG berisi chunk `tsDa` diekstrak isinya, dan file `.jpg`/`.png`
    berisi TS mentah (`0x47`) disajikan sebagai `video/mp2t`.
-5. Subtitle dan host yang mati/timeout dilewati; `subtitles` selalu `[]` dan
-   `embed` menunjuk halaman embed Vidrock.
+5. Semua sumber non-kosong dikembalikan tanpa probe tambahan (sama seperti
+   player Vidrock); `subtitles` selalu `[]` dan `embed` menunjuk halaman embed
+   Vidrock.
 
 ## Keamanan
 

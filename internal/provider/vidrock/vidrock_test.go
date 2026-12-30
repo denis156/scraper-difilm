@@ -90,10 +90,6 @@ func TestFetchMovie(t *testing.T) {
 			apiPath = r.URL.Path
 		}
 		if r.URL.Path != "/api/movie/550" {
-			if strings.HasPrefix(r.URL.Path, "/hls/") || strings.HasPrefix(r.URL.Path, "/files/") {
-				w.WriteHeader(http.StatusOK)
-				return
-			}
 			http.NotFound(w, r)
 			return
 		}
@@ -102,7 +98,6 @@ func TestFetchMovie(t *testing.T) {
 			"Zeta":  map[string]any{"url": enc(srvURL + "/hls/zeta.m3u8"), "type": "hls", "language": "English"},
 			"Alpha": map[string]any{"url": enc(srvURL + "/hls/alpha.m3u8?x=1"), "type": "HLS"},
 			"Movie": map[string]any{"url": enc(srvURL + "/files/movie.mp4"), "type": "mp4"},
-			"Dead":  map[string]any{"url": enc(srvURL + "/dead/master.m3u8"), "type": "hls"},
 			"Dup":   map[string]any{"url": enc(srvURL + "/hls/alpha.m3u8?x=1"), "type": "hls"},
 			"Empty": map[string]any{"url": "", "type": "hls"},
 			"Bad":   map[string]any{"url": "not-base64!", "type": "hls"},
@@ -136,8 +131,8 @@ func TestFetchMovie(t *testing.T) {
 	if len(res.Sources) != 3 {
 		t.Fatalf("sources = %+v, want 3", res.Sources)
 	}
-	// Alive sources are sorted by provider server name: Alpha (HLS), Movie (MP4), Zeta (HLS).
-	// Dead mirrors are skipped and duplicate URLs are deduplicated.
+	// Sources are sorted by provider server name: Alpha (HLS), Movie (MP4), Zeta (HLS).
+	// Duplicate URLs are deduplicated.
 	want := []struct {
 		typ      string
 		quality  string
@@ -177,10 +172,6 @@ func TestFetchTVCallsEpisodeEndpoint(t *testing.T) {
 			gotPath = r.URL.Path
 		}
 		if r.URL.Path != "/api/tv/1396/2/3" {
-			if r.URL.Path == "/tv/master.m3u8" {
-				w.WriteHeader(http.StatusOK)
-				return
-			}
 			http.NotFound(w, r)
 			return
 		}
@@ -242,27 +233,6 @@ func TestFetchNoSourcesAndErrors(t *testing.T) {
 				t.Fatal("Fetch succeeded, want error")
 			}
 		})
-	}
-}
-
-func TestFetchAllMirrorsDead(t *testing.T) {
-	var srvURL string
-	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/movie/1" {
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"A": map[string]any{"url": encryptSourceURL(t, srvURL+"/dead/master.m3u8"), "type": "hls"},
-			})
-			return
-		}
-		w.WriteHeader(http.StatusBadGateway)
-	})
-	p, srv, _ := newTestProvider(t, handler)
-	defer srv.Close()
-	srvURL = srv.URL
-
-	_, err := p.Fetch(context.Background(), provider.Media{Type: "movie", TMDBID: 1})
-	if err != provider.ErrNoSources {
-		t.Fatalf("err = %v, want %v", err, provider.ErrNoSources)
 	}
 }
 

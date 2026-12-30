@@ -16,8 +16,6 @@ import (
 	"net/http"
 	"sort"
 	"strings"
-	"sync"
-	"time"
 
 	"github.com/denis156/scraper-difilm/internal/httpx"
 	"github.com/denis156/scraper-difilm/internal/provider"
@@ -27,7 +25,6 @@ const (
 	defaultBaseURL = "https://vidrock.to"
 
 	maxAPIResponseBytes = 2 << 20
-	probeTimeout        = 3 * time.Second
 	sourceKeyHex        = "7f3e9c2a8b5d1f4e6a9c3b7d2e5f8a1c4b6d9e2f5a8c1b4d7e9f2a5c8b1d4e7f"
 )
 
@@ -156,13 +153,8 @@ func (p *Provider) Fetch(ctx context.Context, media provider.Media) (*provider.R
 		return nil, provider.ErrNoSources
 	}
 
-	alive := p.probeAll(ctx, candidates, headers)
-
 	sources := make([]provider.Source, 0, len(candidates))
-	for i, c := range candidates {
-		if !alive[i] {
-			continue
-		}
+	for _, c := range candidates {
 		var link string
 		var err error
 		switch c.typ {
@@ -198,43 +190,6 @@ func (p *Provider) Fetch(ctx context.Context, media provider.Media) (*provider.R
 			URL:  p.embedURL(media),
 		},
 	}, nil
-}
-
-// probeAll checks candidate URLs concurrently with a short timeout and reports
-// which are reachable. Dead or hanging mirrors are skipped without failing the
-// whole request as long as another mirror responds.
-func (p *Provider) probeAll(ctx context.Context, items []candidate, headers map[string]string) []bool {
-	alive := make([]bool, len(items))
-	var wg sync.WaitGroup
-	for i := range items {
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
-			alive[i] = p.probe(ctx, items[i].rawURL, headers)
-		}(i)
-	}
-	wg.Wait()
-	return alive
-}
-
-func (p *Provider) probe(ctx context.Context, rawURL string, headers map[string]string) bool {
-	probeCtx, cancel := context.WithTimeout(ctx, probeTimeout)
-	defer cancel()
-	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, rawURL, nil)
-	if err != nil {
-		return false
-	}
-	req.Header.Set("User-Agent", httpx.DefaultUserAgent)
-	req.Header.Set("Accept", "*/*")
-	for k, v := range headers {
-		req.Header.Set(k, v)
-	}
-	resp, err := p.client.Do(req)
-	if err != nil {
-		return false
-	}
-	_ = resp.Body.Close()
-	return resp.StatusCode >= 200 && resp.StatusCode < 400
 }
 
 func (p *Provider) apiURL(media provider.Media) string {
