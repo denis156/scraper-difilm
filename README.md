@@ -1,12 +1,15 @@
 # scraper-difilm
 
-Backend "scraper" untuk DiFilm. Saat ini hanya berisi satu provider: **vidlink.pro**.
-Ditulis dengan Go (stdlib `net/http` + `golang.org/x/crypto/nacl/secretbox`),
-tanpa browser headless, database, atau Redis — cocok untuk VPS 1 vCPU / 1 GB RAM.
+Backend "scraper" untuk DiFilm. Mendukung dua provider: **vidlink.pro** (default)
+dan **vidsrc** (`vidsrc2.ru`), dipilih manual lewat query `?provider=vidlink|vidsrc`.
+Ditulis dengan Go (stdlib `net/http` + `golang.org/x/crypto` + `wazero` untuk
+dekripsi WASM per-respons), tanpa browser headless, database, atau Redis — cocok
+untuk VPS 1 vCPU / 1 GB RAM.
 
 ## Fitur
 
 - `GET /api/v1/movie/{tmdbId}` dan `GET /api/v1/tv/{tmdbId}/seasons/{s}/episodes/{e}`
+  dengan query opsional `?provider=vidlink` (default) atau `?provider=vidsrc`
 - Auth API key (`X-API-Key` atau `Authorization: Bearer`) untuk endpoint API
 - Cache in-memory + singleflight (error tidak di-cache), header `X-Cache: HIT|MISS`
 - URL stream/subtitle bertanda tangan HMAC-SHA256 dan kedaluwarsa
@@ -47,6 +50,10 @@ curl -H "X-API-Key: $SCRAPER_API_KEY" \
 
 curl -H "Authorization: Bearer $SCRAPER_API_KEY" \
   http://localhost:8080/api/v1/tv/1396/seasons/1/episodes/2
+
+# Provider kedua (vidsrc)
+curl -H "X-API-Key: $SCRAPER_API_KEY" \
+  "http://localhost:8080/api/v1/movie/550?provider=vidsrc"
 ```
 
 ## Konfigurasi
@@ -65,6 +72,7 @@ Semua lewat environment variable (lihat `.env.example`).
 | `STREAM_URL_TTL` | `6h` | Umur URL stream/subtitle bertanda tangan (1m–24h) |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error` |
 | `VIDLINK_BASE_URL` | `https://vidlink.pro` | Override origin Vidlink |
+| `VIDSRC_BASE_URL` | `https://vidsrc2.ru` | Override origin Vidsrc |
 
 ## Format respons API
 
@@ -104,9 +112,10 @@ Semua lewat environment variable (lihat `.env.example`).
   sumber subtitle internal nanti.
 - Error selalu berbentuk `{"error":{"code":"...","message":"..."}}`.
 
-Status error penting: `400` parameter tidak valid, `401` API key salah/hilang,
-`404 no_sources`, `502 provider_error`, `504 provider_timeout`,
-`403 invalid_token`/`expired_token` untuk URL stream/subtitle.
+Status error penting: `400` parameter tidak valid / `invalid_provider`,
+`401` API key salah/hilang, `404 no_sources`, `502 provider_error`,
+`504 provider_timeout`, `403 invalid_token`/`expired_token` untuk URL
+stream/subtitle.
 
 ## Cara kerja provider Vidlink
 
@@ -128,6 +137,24 @@ Status error penting: `400` parameter tidak valid, `401` API key salah/hilang,
    (mengambil SRT/VTT upstream maks 4 MiB dan mengonversi SRT → WebVTT).
 6. Retry 1x untuk HTTP 429/5xx; error 4xx lain langsung dikembalikan.
 
+## Cara kerja provider Vidsrc
+
+1. Ambil halaman embed `vidsrc2.ru`, cari endpoint `vs_src.php`, panggil untuk
+   mendapatkan URL halaman landing dalam (`window.CFG`), lalu buka halaman
+   player (`window.CONFIG`) untuk endpoint stream API dan `apiToken`
+   (sekali pakai; retry 1x dengan memuat ulang player bila `403`).
+2. Panggil stream API dengan `stream_urls&api_token=...`; respons berisi
+   `stream_urls` terenkripsi dan `vs.wasm_url` yang berubah per respons.
+   WASM decryptor dijalankan dengan `wazero` (tanpa browser) untuk memperoleh
+   daftar URL HLS `/plp/...`.
+3. Tiap host stream memanggil `/generate.php?api_token=<gen_token>` untuk
+   token playback JWT, lalu URL playlist ditandatangani dengan `?token=JWT`.
+4. Proxy playlist meneruskan query token ke varian/segmen. Segmen `/staticp/`
+   berupa JPEG dengan prefiks foto di depan MPEG-TS; jumlah byte prefiks
+   dihitung dari nama file (`parseInt(hex) - parseInt(ck[:7])`) lalu dibuang
+   saat streaming dan disajikan sebagai `video/mp2t`.
+5. Vidsrc tidak menyediakan subtitle yang dipakai, jadi `subtitles` selalu `[]`.
+
 ## Keamanan
 
 - **API key** hanya untuk `/api/v1/...`; dibandingkan dalam waktu konstan
@@ -141,8 +168,8 @@ Status error penting: `400` parameter tidak valid, `401` API key salah/hilang,
 - **SSRF**: semua koneksi outbound lewat `httpx.NewClient()` yang memeriksa IP
   hasil resolve pada saat dial; alamat private/loopback/link-local/CGNAT/
   dokumentasi/benchmark diblokir, termasuk IPv4-mapped IPv6. Redirect dibatasi
-  5 hop dan hanya http(s). `PUBLIC_BASE_URL`/`VIDLINK_BASE_URL` harus origin
-  tanpa path.
+  5 hop dan hanya http(s). `PUBLIC_BASE_URL`/`VIDLINK_BASE_URL`/`VIDSRC_BASE_URL`
+  harus origin tanpa path.
 - Log tidak pernah mencatat token stream/subtitle; hanya host/route/status.
 - Catatan: jika environment memakai `HTTP_PROXY`, koneksi menuju proxy juga
   melewati pemeriksaan IP (proxy lokal akan ditolak). Di VPS produksi biasanya
@@ -187,9 +214,9 @@ Set `PUBLIC_BASE_URL=https://scraper.example.com` dan
 
 ## Batasan saat ini
 
-- Hanya provider `vidlink`. Rencana provider berikutnya ditambahkan sebagai
-  paket `internal/provider/<nama>` yang mengimplementasikan `provider.Provider`,
-  tanpa mengubah layer server.
+- Provider dipilih manual (`vidlink` / `vidsrc`); tidak ada fallback otomatis.
+  Provider baru ditambahkan sebagai paket `internal/provider/<nama>` yang
+  mengimplementasikan `provider.Provider`, tanpa mengubah layer server.
 - DASH/MPD belum di-proxy (sumber DASH dilewati, pakai `embed`).
 - Sumber `requiresProxy: true` dengan `headers` kosong kadang sudah kedaluwarsa
   di sisi Vidlink; proxy tetap mencobanya (best-effort) dan `embed` tersedia
@@ -210,6 +237,7 @@ internal/cache/              TTL cache + singleflight generik
 internal/httpx/              HTTP client outbound + proteksi SSRF
 internal/provider/           kontrak Provider/Source/Subtitle/Embed
 internal/provider/vidlink/   token secretbox + klien API Vidlink
+internal/provider/vidsrc/    alur HTTP vidsrc + dekripsi WASM (wazero)
 internal/stream/             signer HMAC, linker, proxy MP4/HLS, SRT→VTT
 internal/server/             routing, auth, CORS, cache, log, recovery
 deploy/                      unit systemd
