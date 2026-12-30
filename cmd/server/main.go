@@ -13,7 +13,9 @@ import (
 
 	"github.com/denis156/scraper-difilm/internal/config"
 	"github.com/denis156/scraper-difilm/internal/httpx"
+	"github.com/denis156/scraper-difilm/internal/provider"
 	"github.com/denis156/scraper-difilm/internal/provider/vidlink"
+	"github.com/denis156/scraper-difilm/internal/provider/vidsrc"
 	"github.com/denis156/scraper-difilm/internal/server"
 	"github.com/denis156/scraper-difilm/internal/stream"
 )
@@ -46,7 +48,17 @@ func run() error {
 		return err
 	}
 
-	srv, err := server.New(cfg, vid, signer, linker, client, logger)
+	vidsrcProvider, err := vidsrc.New(vidsrc.Config{
+		BaseURL: cfg.VidsrcBaseURL,
+		Client:  client,
+		Linker:  linker,
+	})
+	if err != nil {
+		return err
+	}
+
+	providers := []provider.Provider{vid, vidsrcProvider}
+	srv, err := server.New(cfg, providers, vid.Name(), signer, linker, client, logger)
 	if err != nil {
 		return err
 	}
@@ -68,7 +80,8 @@ func run() error {
 	go func() {
 		logger.Info("starting scraper-difilm",
 			"addr", cfg.Addr,
-			"provider", vid.Name(),
+			"providers", []string{vid.Name(), vidsrcProvider.Name()},
+			"default_provider", vid.Name(),
 			"cache_ttl", cfg.CacheTTL.String(),
 			"provider_timeout", cfg.ProviderTimeout.String(),
 			"stream_url_ttl", cfg.StreamURLTTL.String(),

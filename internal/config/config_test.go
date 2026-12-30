@@ -24,6 +24,9 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.VidlinkBaseURL != "https://vidlink.pro" {
 		t.Errorf("VidlinkBaseURL = %q", cfg.VidlinkBaseURL)
 	}
+	if cfg.VidsrcBaseURL != "https://vidsrc2.ru" {
+		t.Errorf("VidsrcBaseURL = %q", cfg.VidsrcBaseURL)
+	}
 	if len(cfg.SigningKey) != 32 {
 		t.Errorf("derived signing key length = %d, want 32", len(cfg.SigningKey))
 	}
@@ -43,6 +46,7 @@ func TestLoadCustomValues(t *testing.T) {
 		"STREAM_URL_TTL":     "2h",
 		"PUBLIC_BASE_URL":    "https://Scraper.Example.com/",
 		"VIDLINK_BASE_URL":   "https://vidlink.pro/",
+		"VIDSRC_BASE_URL":    "https://Vidsrc.Example.com/",
 		"LOG_LEVEL":          "debug",
 	}))
 	if err != nil {
@@ -56,6 +60,9 @@ func TestLoadCustomValues(t *testing.T) {
 	}
 	if cfg.PublicBaseURL != "https://scraper.example.com" {
 		t.Errorf("PublicBaseURL = %q", cfg.PublicBaseURL)
+	}
+	if cfg.VidsrcBaseURL != "https://vidsrc.example.com" {
+		t.Errorf("VidsrcBaseURL = %q", cfg.VidsrcBaseURL)
 	}
 	if cfg.CacheTTL != 5*time.Minute || cfg.ProviderTimeout != 8*time.Second || cfg.StreamURLTTL != 2*time.Hour {
 		t.Errorf("unexpected durations: %v %v %v", cfg.CacheTTL, cfg.ProviderTimeout, cfg.StreamURLTTL)
@@ -78,6 +85,7 @@ func TestLoadRejectsInvalidValues(t *testing.T) {
 		{"bad provider timeout", map[string]string{"PROVIDER_TIMEOUT": "2m"}, "PROVIDER_TIMEOUT"},
 		{"bad log level", map[string]string{"LOG_LEVEL": "trace"}, "LOG_LEVEL"},
 		{"base url with path", map[string]string{"PUBLIC_BASE_URL": "https://example.com/scraper"}, "PUBLIC_BASE_URL"},
+		{"bad vidsrc base url", map[string]string{"VIDSRC_BASE_URL": "https://example.com/path"}, "VIDSRC_BASE_URL"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

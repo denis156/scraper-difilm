@@ -32,20 +32,44 @@ const (
 
 // Server holds the HTTP dependencies for the scraper service.
 type Server struct {
-	cfg            config.Config
-	provider       provider.Provider
-	logger         *slog.Logger
-	proxy          *stream.Proxy
-	cache          *cache.Cache[*provider.Result]
-	mux            *http.ServeMux
-	allowedOrigins map[string]struct{}
+	cfg             config.Config
+	providers       map[string]provider.Provider
+	defaultProvider string
+	logger          *slog.Logger
+	proxy           *stream.Proxy
+	cache           *cache.Cache[*provider.Result]
+	mux             *http.ServeMux
+	allowedOrigins  map[string]struct{}
 }
 
-// New constructs a Server. client is used by the stream/subtitle proxy; pass
-// httpx.NewClient() in production and an httptest-compatible client in tests.
-func New(cfg config.Config, p provider.Provider, signer *stream.Signer, linker *stream.Linker, client *http.Client, logger *slog.Logger) (*Server, error) {
-	if p == nil {
-		return nil, errors.New("server: provider is required")
+// New constructs a Server with a registry of providers. Requests select a
+// provider with the "provider" query parameter; when absent defaultProvider is
+// used. client is used by the stream/subtitle proxy; pass httpx.NewClient() in
+// production and an httptest-compatible client in tests.
+func New(cfg config.Config, providers []provider.Provider, defaultProvider string, signer *stream.Signer, linker *stream.Linker, client *http.Client, logger *slog.Logger) (*Server, error) {
+	if len(providers) == 0 {
+		return nil, errors.New("server: at least one provider is required")
+	}
+	registry := make(map[string]provider.Provider, len(providers))
+	for _, p := range providers {
+		if p == nil {
+			return nil, errors.New("server: provider is required")
+		}
+		name := strings.ToLower(strings.TrimSpace(p.Name()))
+		if name == "" {
+			return nil, errors.New("server: provider name is required")
+		}
+		if _, exists := registry[name]; exists {
+			return nil, fmt.Errorf("server: duplicate provider %q", name)
+		}
+		registry[name] = p
+	}
+	defaultProvider = strings.ToLower(strings.TrimSpace(defaultProvider))
+	if defaultProvider == "" {
+		defaultProvider = strings.ToLower(strings.TrimSpace(providers[0].Name()))
+	}
+	if _, ok := registry[defaultProvider]; !ok {
+		return nil, fmt.Errorf("server: default provider %q is not registered", defaultProvider)
 	}
 	if signer == nil || linker == nil {
 		return nil, errors.New("server: signer and linker are required")
@@ -66,12 +90,13 @@ func New(cfg config.Config, p provider.Provider, signer *stream.Signer, linker *
 	}
 
 	s := &Server{
-		cfg:            cfg,
-		provider:       p,
-		logger:         logger,
-		proxy:          stream.NewProxy(client, signer, cfg.StreamURLTTL, logger),
-		cache:          cache.New[*provider.Result](cfg.CacheTTL, maxCacheEntries),
-		allowedOrigins: origins,
+		cfg:             cfg,
+		providers:       registry,
+		defaultProvider: defaultProvider,
+		logger:          logger,
+		proxy:           stream.NewProxy(client, signer, cfg.StreamURLTTL, logger),
+		cache:           cache.New[*provider.Result](cfg.CacheTTL, maxCacheEntries),
+		allowedOrigins:  origins,
 	}
 
 	mux := http.NewServeMux()
@@ -133,22 +158,39 @@ func (s *Server) handleTV(w http.ResponseWriter, r *http.Request) {
 	s.serveMedia(w, r, provider.Media{Type: "tv", TMDBID: id, Season: season, Episode: episode})
 }
 
+func (s *Server) selectProvider(r *http.Request) (provider.Provider, error) {
+	name := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("provider")))
+	if name == "" {
+		name = s.defaultProvider
+	}
+	p, ok := s.providers[name]
+	if !ok {
+		return nil, fmt.Errorf("unknown provider %q", name)
+	}
+	return p, nil
+}
+
 func (s *Server) serveMedia(w http.ResponseWriter, r *http.Request, media provider.Media) {
-	key := s.provider.Name() + ":" + media.Key()
+	selected, err := s.selectProvider(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_provider", "unknown provider")
+		return
+	}
+	key := selected.Name() + ":" + media.Key()
 	result, hit, err := s.cache.GetOrLoad(r.Context(), key, func(ctx context.Context) (*provider.Result, error) {
 		// Detach from the first caller's cancellation so one aborted client does
 		// not fail other requests sharing this in-flight scrape. The provider
 		// timeout still bounds the work.
 		loadCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.cfg.ProviderTimeout)
 		defer cancel()
-		res, err := s.provider.Fetch(loadCtx, media)
+		res, err := selected.Fetch(loadCtx, media)
 		if err == nil && res == nil {
 			return nil, errors.New("provider returned an empty result")
 		}
 		return res, err
 	})
 	if err != nil {
-		s.writeProviderError(w, media, err)
+		s.writeProviderError(w, media, selected.Name(), err)
 		return
 	}
 
@@ -160,17 +202,17 @@ func (s *Server) serveMedia(w http.ResponseWriter, r *http.Request, media provid
 	writeJSON(w, http.StatusOK, result)
 }
 
-func (s *Server) writeProviderError(w http.ResponseWriter, media provider.Media, err error) {
+func (s *Server) writeProviderError(w http.ResponseWriter, media provider.Media, providerName string, err error) {
 	switch {
 	case errors.Is(err, provider.ErrNoSources):
 		writeError(w, http.StatusNotFound, "no_sources", "no playable sources were found for this media")
 	case errors.Is(err, context.DeadlineExceeded):
-		s.logger.Warn("provider timeout", "provider", s.provider.Name(), "media", media.Key())
+		s.logger.Warn("provider timeout", "provider", providerName, "media", media.Key())
 		writeError(w, http.StatusGatewayTimeout, "provider_timeout", "provider request timed out")
 	case errors.Is(err, context.Canceled):
 		writeError(w, http.StatusServiceUnavailable, "request_canceled", "request was canceled")
 	default:
-		s.logger.Warn("provider fetch failed", "provider", s.provider.Name(), "media", media.Key(), "error", err)
+		s.logger.Warn("provider fetch failed", "provider", providerName, "media", media.Key(), "error", err)
 		writeError(w, http.StatusBadGateway, "provider_error", "provider is currently unavailable")
 	}
 }

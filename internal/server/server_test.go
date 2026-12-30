@@ -55,7 +55,7 @@ func newTestServer(t *testing.T, fp *fakeProvider, client *http.Client, origins 
 	signer := stream.NewSigner(cfg.SigningKey)
 	linker := stream.NewLinker(signer, cfg.PublicBaseURL, cfg.StreamURLTTL)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	s, err := New(cfg, fp, signer, linker, client, logger)
+	s, err := New(cfg, []provider.Provider{fp}, fp.Name(), signer, linker, client, logger)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -220,6 +220,71 @@ func TestProviderErrorMapping(t *testing.T) {
 	}
 }
 
+func TestProviderSelection(t *testing.T) {
+	primary := &fakeProvider{name: "primary", fetch: func(ctx context.Context, media provider.Media) (*provider.Result, error) {
+		res := emptyResult(media)
+		res.Provider = "primary"
+		return res, nil
+	}}
+	secondary := &fakeProvider{name: "secondary", fetch: func(ctx context.Context, media provider.Media) (*provider.Result, error) {
+		res := emptyResult(media)
+		res.Provider = "secondary"
+		return res, nil
+	}}
+	cfg := config.Config{
+		APIKey:          testAPIKey,
+		SigningKey:      []byte("test-signing-key-0123456789"),
+		CacheTTL:        time.Minute,
+		ProviderTimeout: time.Second,
+		StreamURLTTL:    time.Hour,
+	}
+	signer := stream.NewSigner(cfg.SigningKey)
+	linker := stream.NewLinker(signer, "", cfg.StreamURLTTL)
+	s, err := New(cfg, []provider.Provider{primary, secondary}, "primary", signer, linker, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	h := s.Handler()
+
+	get := func(path string) (*httptest.ResponseRecorder, string) {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set("X-API-Key", testAPIKey)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		var body struct {
+			Provider string `json:"provider"`
+		}
+		_ = json.Unmarshal(rec.Body.Bytes(), &body)
+		return rec, body.Provider
+	}
+
+	rec, providerName := get("/api/v1/movie/155")
+	if rec.Code != http.StatusOK || providerName != "primary" {
+		t.Fatalf("default = %d provider=%q body=%s", rec.Code, providerName, rec.Body.String())
+	}
+	rec, providerName = get("/api/v1/movie/155?provider=secondary")
+	if rec.Code != http.StatusOK || providerName != "secondary" {
+		t.Fatalf("secondary = %d provider=%q body=%s", rec.Code, providerName, rec.Body.String())
+	}
+	// Each provider has its own cache entry.
+	rec, providerName = get("/api/v1/movie/155")
+	if rec.Code != http.StatusOK || providerName != "primary" || rec.Header().Get("X-Cache") != "HIT" {
+		t.Fatalf("primary cached = %d provider=%q X-Cache=%q", rec.Code, providerName, rec.Header().Get("X-Cache"))
+	}
+	rec, providerName = get("/api/v1/movie/155?provider=secondary")
+	if rec.Code != http.StatusOK || providerName != "secondary" || rec.Header().Get("X-Cache") != "HIT" {
+		t.Fatalf("secondary cached = %d provider=%q X-Cache=%q", rec.Code, providerName, rec.Header().Get("X-Cache"))
+	}
+
+	rec, _ = get("/api/v1/movie/155?provider=unknown")
+	if rec.Code != http.StatusBadRequest || decodeError(t, rec.Body.Bytes()) != "invalid_provider" {
+		t.Fatalf("unknown provider = %d %s", rec.Code, rec.Body.String())
+	}
+	if primary.calls.Load() != 1 || secondary.calls.Load() != 1 {
+		t.Fatalf("calls = primary %d secondary %d, want 1 each", primary.calls.Load(), secondary.calls.Load())
+	}
+}
+
 func TestCORS(t *testing.T) {
 	fp := &fakeProvider{fetch: func(ctx context.Context, m provider.Media) (*provider.Result, error) {
 		return emptyResult(m), nil
@@ -303,7 +368,7 @@ func TestEndToEndSignedStreamAndSubtitle(t *testing.T) {
 		res.Subtitles = []provider.Subtitle{{Language: "English", Label: "English", Format: "vtt", URL: subURL}}
 		return res, nil
 	}}
-	s, err := New(cfg, fp, signer, linker, upstream.Client(), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	s, err := New(cfg, []provider.Provider{fp}, fp.Name(), signer, linker, upstream.Client(), slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
