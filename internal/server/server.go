@@ -158,9 +158,10 @@ func (s *Server) handleTV(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_id", "show id must be a positive integer")
 		return
 	}
-	season, ok := parseIntParam(r.PathValue("season"), 1, maxSeason)
+	// Season 0 dipakai TMDB untuk episode Specials.
+	season, ok := parseIntParam(r.PathValue("season"), 0, maxSeason)
 	if !ok {
-		writeError(w, http.StatusBadRequest, "invalid_season", "season must be a positive integer")
+		writeError(w, http.StatusBadRequest, "invalid_season", "season must be a non-negative integer")
 		return
 	}
 	episode, ok := parseIntParam(r.PathValue("episode"), 1, maxEpisode)

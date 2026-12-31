@@ -189,7 +189,7 @@ func TestAuthValidationAndCache(t *testing.T) {
 	}{
 		{"/api/v1/movie/abc", "invalid_id"},
 		{"/api/v1/movie/0", "invalid_id"},
-		{"/api/v1/tv/1396/seasons/0/episodes/1", "invalid_season"},
+		{"/api/v1/tv/1396/seasons/-1/episodes/1", "invalid_season"},
 		{"/api/v1/tv/1396/seasons/1/episodes/x", "invalid_episode"},
 	}
 	for _, tc := range validation {
@@ -200,6 +200,15 @@ func TestAuthValidationAndCache(t *testing.T) {
 	}
 	if fp.calls.Load() != 3 {
 		t.Errorf("validation triggered provider calls: %d", fp.calls.Load())
+	}
+
+	// TMDB Specials memakai season 0.
+	rec = do(http.MethodGet, "/api/v1/tv/1396/seasons/0/episodes/1", "X-API-Key", testAPIKey)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("season 0 = %d %s", rec.Code, rec.Body.String())
+	}
+	if fp.calls.Load() != 4 || len(gotMedia) != 4 || gotMedia[3].Season != 0 || gotMedia[3].Episode != 1 {
+		t.Fatalf("season 0 media = %+v calls=%d", gotMedia, fp.calls.Load())
 	}
 }
 
